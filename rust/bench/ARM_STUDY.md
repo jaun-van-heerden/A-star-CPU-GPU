@@ -1,51 +1,73 @@
 # Arm study: ground truth for the high-D arm benchmark
 
-Research recommendation #0 ([RESEARCH.md](../docs/RESEARCH.md)). The raw
-generated output is below the findings. To reproduce:
+Research recommendations #0 (benchmark hygiene) and #4 (sub-arm heuristic),
+from [RESEARCH.md](../docs/RESEARCH.md). The raw generated output is below
+the findings. To reproduce:
 `cargo run --release --example arm_study -- 100 1500000 4`.
 
-## Findings
+**Truth labels.**
+* **Connected:** a reference run (optimal lazy A*, 1.5 M expansions per
+  direction) found the optimum, or some policy found a path.
+* **Proven disconnected:** some search exhausted its reachable space. All
+  pruning is sound, so this is a proof.
+* **Unknown:** neither happened.
 
-1. **"Unsolved" mostly meant "unknown", not "impossible".** At 5 links, 70%
-   of queries are connected, 5% are proven disconnected and 25% are unknown.
-   At 7 links the split is 38% / 10% / 52%. Proven disconnection is rare.
-   The real problems are hard solvable queries and the inability to prove
-   the rest either way.
-2. **Difficulty is heavy-tailed.** For connected 5-link queries, optimal
-   search needs a median of 752 expansions but a p90 of 777 k. Queries are
-   either trivial or very hard. The old 12-query sample could not show this.
-3. **Optimal lazy A* solves 37 of 70 connected 5-link queries and 18 of 38
-   at 7 links.** Weighted A* with w = 5 solves 60/70 and 35/38, at a mean
-   cost of 1.10× optimal (max 1.70×). Optimal search only rarely proves a
-   query impossible: 4 of 10 disconnected queries at 7 links.
-4. **Bookkeeping waste is confirmed and grows with D.** Optimal lazy mode
-   makes 5.6 (5 links) and 9.1 (7 links) heap pushes per expansion. 37–47%
-   of pops are stale, rising to 57–72% under weighting. This is the target
-   of the single-entry lazy open list (roadmap #1).
-5. **Lazy beats eager more as D grows.** At 7 links lazy runs 2.79 checks
-   per expansion against eager's 10.71, and is 2.8× faster on mean time.
-6. **Clearance certificates are futile at high D (kills roadmap #10 for
-   arms).** The share of checked configurations clear enough to certify
-   their whole one-step neighbourhood is 33% at 3 links, 18% at 5 links and
-   **0% at 7 links**. At 7 links, 36% of checked configurations collide and
-   51% are within half a step of contact. A* spends its checks at the
-   obstacle boundary, where no certificate can help.
-7. **The soundness fix closed 4% of 3-link passages.** The run before the
-   fix found 100/100 queries connected; after it, 4 are proven
-   disconnected. Their only routes either really collided between samples
-   or pass within the conservative margin (at most r/2). Telling these apart
-   needs an exact swept-volume test, which is a possible follow-up.
+## Headline: the sub-arm heuristic
 
-## Consequences for the roadmap
+| | 3 links | 5 links | 7 links |
+|---|---:|---:|---:|
+| Connected queries | 96 | 88 | 51 |
+| Optimal lazy A*, Manhattan heuristic | 96 | 37 | 18 |
+| Optimal lazy A*, sub-arm K = 2 | 96 | 45 | 23 |
+| Optimal lazy A*, sub-arm K = 3 | – | **59** | **29** |
+| Weighted A* w = 5, Manhattan | 96 | 60 | 35 |
+| **Weighted A* w = 2, sub-arm K = 3** | – | **80** | **47** |
+| …its mean / max cost vs optimal | – | 1.049 / 1.310 | 1.036 / 1.207 |
+| w = 5 mean / max cost vs optimal | 1.162 / 1.884 | 1.109 / 1.699 | 1.101 / 1.429 |
 
-* **Highest priority: the heuristic (#4).** Hard solvable queries and
-  unprovable ones dominate. The sub-arm heuristic attacks both: it reduces
-  expansions, and it returns `INFINITE` when the sub-arm is disconnected,
-  which proves the full query impossible.
-* **Next: bookkeeping (#1–#3).** It is now measured precisely, and the waste
-  grows with D.
-* **Dropped for arms:** clearance and diamond certificates (#10). The
-  measured ceiling is 0–18% at 5–7 links.
+* **Optimal search** solves 60% more 5-link queries and 61% more 7-link
+  queries with K = 3, with the same optimal costs (asserted against the
+  reference on every query).
+* **Bounded-suboptimal search** (w = 2 with K = 3) solves **91% of connected
+  5-link and 92% of 7-link queries**. That is more than w = 5 solves, with
+  better paths: mean 1.04–1.05× optimal against 1.10–1.11×, and a max of
+  1.31× against 1.70×.
+* **3 links:** K = 2 cuts median expansions from 5,950 to 352 (17×) and mean
+  time from 18.6 ms to 5.1 ms (3.6×). In the interactive demo's workcell
+  scene the gap is 582× in expansions.
+* **Cost: the heuristic itself is now the bottleneck.** K = 3 settles about
+  190 k sub-arm states per 5-link query (half the 373 k sub-space), which
+  puts median query time at about 215 ms even when the main search needs
+  only about 116 expansions. Next steps: a stronger guide for the backward
+  sub-arm search, reusing sub-arm tables across queries with the same goal,
+  or computing the K = 3 distance only when K = 2 proves too weak.
+* **It proved no new impossibilities on random queries.** The proven-
+  disconnected counts (4, 5, 10) are unchanged. The instant NoPath proof
+  works when the inner links are the ones trapped (demo "Trapped base"
+  scene, test `sub_arm_proves_impossible_queries_instantly`), but random
+  obstacle courses rarely trap the first three links.
+
+## Findings from the classification
+
+1. **Most "unsolved" queries were solvable.** With the new policies finding
+   paths, 88% of 5-link and 51% of 7-link queries are known to be connected.
+   Only 5% and 10% are proven impossible, leaving 7% and 39% unknown.
+2. **Difficulty is heavy-tailed.** For connected 5-link queries, the
+   reference needs a median of 752 expansions but a p90 of 777 k.
+3. **Bookkeeping waste grows with D.** Optimal lazy mode makes 5.6
+   (5 links) and 9.2 (7 links) heap pushes per expansion. 38–47% of pops are
+   stale, rising to 66–74% under weighting. This is the target of the
+   single-entry lazy open list (roadmap #1).
+4. **Lazy beats eager more as D grows.** At 7 links lazy runs 2.8 checks per
+   expansion against eager's 11.1, and is 2.7× faster on mean time.
+5. **Clearance certificates are futile at high D** (roadmap #10 dropped for
+   arms). The share of checked configurations clear enough to certify their
+   one-step neighbourhood is 33% at 3 links, 12% at 5 links and **0% at
+   7 links**.
+6. **The soundness fix closed 4% of 3-link passages.** Before the fix,
+   100/100 queries were connected; after it, 4 are proven disconnected.
+   Their only routes either really collided between samples or pass within
+   the conservative margin (at most r/2).
 
 ---
 
@@ -67,21 +89,23 @@ Optimal-search difficulty of connected queries (forward reference expansions): m
 
 Policies on the 96 connected queries (budget 300000):
 
-| policy | solved | median ms | mean ms | median expansions | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| eager | 96/96 | 7.3 | 17.6 | 5950 | 1.26 | 1.16 | 14% | 2.62 | 1.000 | 1.000 |
-| lazy | 96/96 | 6.9 | 18.7 | 5950 | 3.18 | 2.92 | 64% | 2.26 | 1.000 | 1.000 |
-| lazy w=2 | 96/96 | 2.4 | 10.6 | 2048 | 3.22 | 2.90 | 64% | 2.26 | 1.079 | 1.406 |
-| lazy w=5 | 96/96 | 1.3 | 5.5 | 1157 | 3.27 | 2.90 | 64% | 2.26 | 1.162 | 1.884 |
+| policy | solved | median ms | mean ms | median expansions | sub-arm states | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| eager | 96/96 | 7.3 | 17.5 | 5950 | – | 1.26 | 1.16 | 14% | 2.62 | 1.000 | 1.000 |
+| lazy | 96/96 | 6.7 | 18.6 | 5950 | – | 3.18 | 2.92 | 64% | 2.26 | 1.000 | 1.000 |
+| lazy w=2 | 96/96 | 2.3 | 10.4 | 2048 | – | 3.22 | 2.90 | 64% | 2.26 | 1.079 | 1.406 |
+| lazy w=5 | 96/96 | 1.3 | 5.4 | 1157 | – | 3.27 | 2.90 | 64% | 2.26 | 1.162 | 1.884 |
+| lazy +sub2 | 96/96 | 2.1 | 5.1 | 352 | 2962 | 3.15 | 2.59 | 60% | 2.19 | 1.000 | 1.000 |
 
 Policies on the 4 proven-disconnected queries:
 
 | policy | proved NoPath within budget | mean ms (all) |
 |---|---:|---:|
-| eager | 4/4 | 72.1 |
-| lazy | 4/4 | 81.1 |
-| lazy w=2 | 4/4 | 82.8 |
-| lazy w=5 | 4/4 | 80.8 |
+| eager | 4/4 | 73.2 |
+| lazy | 4/4 | 83.1 |
+| lazy w=2 | 4/4 | 85.7 |
+| lazy w=5 | 4/4 | 84.3 |
+| lazy +sub2 | 4/4 | 79.6 |
 
 Clearance of vertex-checked configurations (optimal lazy, first 20 connected queries), in units of the largest one-step displacement (0.209):
 
@@ -102,81 +126,93 @@ Clearance of vertex-checked configurations (optimal lazy, first 20 connected que
 | truth | queries | share |
 |---|---:|---:|
 | connected (reference found optimum) | 53 | 53% |
-| connected (only a weighted policy found a path) | 17 | 17% |
+| connected (only a weighted policy found a path) | 35 | 35% |
 | **proven disconnected** | 5 | 5% |
-| unknown (both directions hit the cap) | 25 | 25% |
+| unknown (both directions hit the cap) | 7 | 7% |
 
 Optimal-search difficulty of connected queries (forward reference expansions): median 752, p90 776997, max 1472324; within the 300000 budget: 80%.
 
-Policies on the 70 connected queries (budget 300000):
+Policies on the 88 connected queries (budget 300000):
 
-| policy | solved | median ms | mean ms | median expansions | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| eager | 37/70 | 1.3 | 88.8 | 100 | 2.46 | 1.10 | 9% | 4.73 | 1.000 | 1.000 |
-| lazy | 37/70 | 0.4 | 71.2 | 100 | 5.60 | 2.06 | 47% | 2.33 | 1.000 | 1.000 |
-| lazy w=2 | 48/70 | 0.4 | 74.9 | 112 | 5.76 | 3.92 | 70% | 2.54 | 1.066 | 1.377 |
-| lazy w=5 | 60/70 | 0.8 | 116.4 | 231 | 5.80 | 4.40 | 72% | 2.62 | 1.109 | 1.699 |
+| policy | solved | median ms | mean ms | median expansions | sub-arm states | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| eager | 37/88 | 1.3 | 84.7 | 100 | – | 2.49 | 1.11 | 10% | 4.77 | 1.000 | 1.000 |
+| lazy | 37/88 | 0.4 | 63.7 | 100 | – | 5.62 | 2.05 | 47% | 2.33 | 1.000 | 1.000 |
+| lazy w=2 | 48/88 | 0.4 | 80.6 | 112 | – | 5.75 | 3.95 | 71% | 2.49 | 1.066 | 1.377 |
+| lazy w=5 | 60/88 | 0.9 | 121.9 | 231 | – | 5.78 | 4.43 | 74% | 2.53 | 1.109 | 1.699 |
+| lazy +sub2 | 45/88 | 1.6 | 83.7 | 110 | 2096 | 5.61 | 2.08 | 47% | 2.33 | 1.000 | 1.000 |
+| lazy +sub3 | 59/88 | 214.6 | 198.6 | 116 | 190300 | 5.60 | 2.07 | 47% | 2.28 | 1.000 | 1.000 |
+| lazy w=2 +sub3 | 80/88 | 215.4 | 220.6 | 142 | 193475 | 5.67 | 3.81 | 68% | 2.51 | 1.049 | 1.310 |
 
 Policies on the 5 proven-disconnected queries:
 
 | policy | proved NoPath within budget | mean ms (all) |
 |---|---:|---:|
-| eager | 4/5 | 242.2 |
-| lazy | 4/5 | 120.9 |
-| lazy w=2 | 4/5 | 168.6 |
-| lazy w=5 | 4/5 | 158.2 |
+| eager | 4/5 | 250.4 |
+| lazy | 4/5 | 129.2 |
+| lazy w=2 | 4/5 | 176.9 |
+| lazy w=5 | 4/5 | 162.3 |
+| lazy +sub2 | 4/5 | 130.8 |
+| lazy +sub3 | 4/5 | 240.6 |
+| lazy w=2 +sub3 | 4/5 | 233.7 |
 
 Clearance of vertex-checked configurations (optimal lazy, first 20 connected queries), in units of the largest one-step displacement (0.218):
 
 | clearance / step | share of checks |
 |---|---:|
 | folded or outside limits | 2% |
-| colliding (< 0) | 10% |
-| 0 – 0.5 | 38% |
+| colliding (< 0) | 12% |
+| 0 – 0.5 | 43% |
 | 0.5 – 1 | 31% |
-| 1 – 2 | 18% |
+| 1 – 2 | 12% |
 | 2 – 4 | 0% |
 | ≥ 4 | 0% |
 
-18% of checked configurations have clearance ≥ one step, so their whole one-step neighbourhood could be certified without further checks.
+12% of checked configurations have clearance ≥ one step, so their whole one-step neighbourhood could be certified without further checks.
 
 ### 7 links (100 queries, reference cap 1500000 expansions per direction)
 
 | truth | queries | share |
 |---|---:|---:|
 | connected (reference found optimum) | 23 | 23% |
-| connected (only a weighted policy found a path) | 15 | 15% |
+| connected (only a weighted policy found a path) | 28 | 28% |
 | **proven disconnected** | 10 | 10% |
-| unknown (both directions hit the cap) | 52 | 52% |
+| unknown (both directions hit the cap) | 39 | 39% |
 
 Optimal-search difficulty of connected queries (forward reference expansions): median 298, p90 150347, max 1069778; within the 300000 budget: 95%.
 
-Policies on the 38 connected queries (budget 300000):
+Policies on the 51 connected queries (budget 300000):
 
-| policy | solved | median ms | mean ms | median expansions | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| eager | 18/38 | 7.2 | 348.9 | 298 | 4.66 | 1.03 | 3% | 10.71 | 1.000 | 1.000 |
-| lazy | 18/38 | 1.6 | 124.3 | 298 | 9.07 | 1.84 | 37% | 2.79 | 1.000 | 1.000 |
-| lazy w=2 | 33/38 | 2.3 | 47.6 | 166 | 9.14 | 4.53 | 57% | 3.54 | 1.065 | 1.347 |
-| lazy w=5 | 35/38 | 1.8 | 99.8 | 166 | 9.22 | 5.39 | 59% | 3.78 | 1.101 | 1.429 |
+| policy | solved | median ms | mean ms | median expansions | sub-arm states | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| eager | 18/51 | 8.4 | 353.0 | 298 | – | 4.83 | 1.02 | 2% | 11.11 | 1.000 | 1.000 |
+| lazy | 18/51 | 1.6 | 130.9 | 298 | – | 9.19 | 1.85 | 38% | 2.83 | 1.000 | 1.000 |
+| lazy w=2 | 33/51 | 2.7 | 51.5 | 166 | – | 9.20 | 4.77 | 66% | 3.32 | 1.065 | 1.347 |
+| lazy w=5 | 35/51 | 1.9 | 103.7 | 166 | – | 9.23 | 5.35 | 68% | 3.36 | 1.101 | 1.429 |
+| lazy +sub2 | 23/51 | 3.2 | 68.2 | 162 | 767 | 9.15 | 1.79 | 31% | 2.78 | 1.000 | 1.000 |
+| lazy +sub3 | 29/51 | 72.7 | 162.6 | 162 | 97515 | 9.13 | 1.68 | 30% | 2.65 | 1.000 | 1.000 |
+| lazy w=2 +sub3 | 47/51 | 71.4 | 193.1 | 166 | 137245 | 9.16 | 4.41 | 56% | 3.55 | 1.036 | 1.207 |
 
 Policies on the 10 proven-disconnected queries:
 
 | policy | proved NoPath within budget | mean ms (all) |
 |---|---:|---:|
-| eager | 4/10 | 2516.8 |
-| lazy | 4/10 | 690.1 |
-| lazy w=2 | 4/10 | 912.1 |
-| lazy w=5 | 4/10 | 898.2 |
+| eager | 4/10 | 2642.1 |
+| lazy | 4/10 | 725.5 |
+| lazy w=2 | 4/10 | 941.4 |
+| lazy w=5 | 4/10 | 905.8 |
+| lazy +sub2 | 4/10 | 721.4 |
+| lazy +sub3 | 4/10 | 761.4 |
+| lazy w=2 +sub3 | 4/10 | 1084.8 |
 
 Clearance of vertex-checked configurations (optimal lazy, first 20 connected queries), in units of the largest one-step displacement (0.249):
 
 | clearance / step | share of checks |
 |---|---:|
 | folded or outside limits | 0% |
-| colliding (< 0) | 36% |
-| 0 – 0.5 | 51% |
-| 0.5 – 1 | 13% |
+| colliding (< 0) | 37% |
+| 0 – 0.5 | 52% |
+| 0.5 – 1 | 11% |
 | 1 – 2 | 0% |
 | 2 – 4 | 0% |
 | ≥ 4 | 0% |

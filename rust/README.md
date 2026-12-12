@@ -66,6 +66,12 @@ python3 bench/py_compare.py                  # Python baseline (from the repo ro
 4. **High-D arms are limited by the heuristic, not the engine.** Optimal search
    solves only 2 of 12 random 5-link queries within 300 k expansions. Weighted
    A* gets to 5 of 12. This is the main open problem; see the roadmap.
+7. **The sub-arm heuristic is the biggest high-D win so far.** Exact
+   distances for the first K = 3 links, plus weighted Manhattan for the
+   rest, let optimal search solve 60% more 5- and 7-link queries. With
+   w = 2 it solves 91–92% of connected queries at about 1.04× optimal
+   cost, beating w = 5 on both count and path quality. Its own sub-arm
+   search is now the main cost (arm study).
 6. **Benchmark hygiene changes the story.** On 300 classified queries (arm
    study), 70% of 5-link and 38% of 7-link queries are connected. Optimal
    lazy A* solves about half of those, and w = 5 solves about 90%. A* spends
