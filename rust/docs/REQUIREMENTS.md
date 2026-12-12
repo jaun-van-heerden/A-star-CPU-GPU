@@ -67,6 +67,23 @@ Consequences:
 | FR-14 | Arm domain: N-link planar arm with capsule links; circle and wall obstacles of any size (including zero); joint limits; a fold limit for adjacent links; checking of swept motion between states; joint wrap-around; per-joint cost weights. | `arm::*` |
 | FR-15 | 3D voxel domain: 26-connected with no corner cutting, and a configurable separation radius between agents. | `mapf::drone_swarm_conflict_free` |
 
+### 4.1 Certified-region acceleration (v1.1)
+
+Motivation: the dominant cost in high-D arm search is repeated validity
+checking, and free space compresses well into axis-aligned boxes stretched
+per axis. Measured upper bound: a median of 195 grid states per free box at
+5 links and 585 at 7 links. Boxes of equal width per axis compress to 1, so
+boxes must be anisotropic.
+
+| ID | Requirement | Verified by |
+|---|---|---|
+| FR-16 | The core search crate is unchanged. Certification is a separate, domain-agnostic layer that works for **any dimension `D`** and any `Problem` whose states map to integer points in a `D`-box. | `git diff` of `lazystar/` is empty; `certify::*` tests at D = 2, 3, 4 on a synthetic domain |
+| FR-17 | **Soundness.** A region the oracle declares `Free` must make every point of the *continuous* closed box valid. A region declared `Blocked` must make every grid point in the box invalid. The wrapper never contradicts the base problem. | `certify::wrapper_never_contradicts_base`, `arm::box_oracle_is_sound` |
+| FR-18 | **Transparency.** Wrapping a problem changes neither the path nor the cost, under either evaluation policy. | `certify::identical_results`, `arm::certified_search_identical` |
+| FR-19 | An edge is certified only when both endpoints lie in the same `Free` box. Boxes are convex, so the swept motion stays inside. Every other edge falls back to the base check. | `certify::*` |
+| FR-20 | The tree refines lazily, only where queried. It has a minimum box volume and a node budget, so memory stays bounded. It can be reused across queries in the same environment. | `certify::budget_respected`, benchmark |
+| FR-21 | Instrumentation reports vertices and edges certified, refuted and passed to the fallback, plus oracle calls and node count. | benchmark |
+
 ## 5. Non-functional requirements
 
 | ID | Requirement | Verified by |
@@ -77,6 +94,7 @@ Consequences:
 | NFR-4 | Memory is O(nodes generated). Each node record is ≤ 24 bytes plus the state. | design review |
 | NFR-5 | Optimality is cross-checked against brute-force Dijkstra on randomised instances. Every FR has at least one test. | test suite |
 | NFR-6 | Stable Rust only, with no OS-specific code, so it can be cross-compiled for embedded Linux. | CI build |
+| NFR-7 | The certification layer has no dependency other than the core, and uses no `unsafe`. When nothing certifies, its overhead must be measured and reported. | `Cargo.toml`, benchmark |
 
 ## 6. Out of scope for v1 (planned for later versions)
 

@@ -9,6 +9,7 @@ with domains for robot arms, AGV fleets (space-time) and drone swarms.
 
 ```
 lazystar/            core engine: Problem trait + Searcher (0 deps, no unsafe)
+lazystar-certify/    optional, dimension-generic certified-box index (any Problem, any D)
 lazystar-domains/    arm, grid2d, voxel3d, spacetime, mapf
   examples/bench.rs  benchmarks (NFR-1)
   tests/             domain verification
@@ -32,7 +33,7 @@ substrate (a road graph, a hex grid, and so on), implement
 `spatial::SpatialGraph`; space-time planning and MAPF then work unchanged.
 
 ```sh
-cargo test                                   # 38 tests
+cargo test                                   # 46 tests
 cargo run --release --example bench          # all benchmark sections
 cargo run --release --example bench arm agv  # selected sections only
 python3 bench/py_compare.py                  # Python baseline (from the repo root: rust/bench/...)
@@ -48,6 +49,8 @@ python3 bench/py_compare.py                  # Python baseline (from the repo ro
 | NFR-1 throughput ≥ 1 M exp/s | ✅ | 4.7–5.8 M exp/s on grids up to 2048² |
 | NFR-1 arm check ≥ 20× Python | ✅ | 90–340 ns vs 16–27 µs per check (**80–180×**), while doing more work |
 | NFR-3 zero deps, no unsafe | ✅ | `lazystar/Cargo.toml`, `#![forbid(unsafe_code)]` |
+| FR-16 to FR-21 (certified boxes) | ✅ | Core unchanged (`git diff` of `lazystar/` is empty). Generic tests at D = 2, 3, 4 on a synthetic domain. The arm oracle was probed at 600 points per `Free` box. Paths are identical with and without certification. |
+| NFR-7 certification overhead | ⚠️ measured | 5–38% slower on sparse maps, 1.0–1.3× faster on cluttered maps (see `bench/RESULTS.md` §2, §2b) |
 
 ## What the benchmarks taught us
 
@@ -60,13 +63,22 @@ python3 bench/py_compare.py                  # Python baseline (from the repo ro
 4. **High-D arms are limited by the heuristic, not the engine.** Optimal search
    solves only 2 of 12 random 5-link queries within 300 k expansions. Weighted
    A* gets to 5 of 12. This is the main open problem; see the roadmap.
+5. **Native collision checks are no longer the bottleneck.** Profiling shows
+   64–81% of arm search time goes to the open list and hash map. Certified
+   boxes (a general D-dimensional index) are sound and transparent, but they
+   only pay on cluttered maps (up to 1.3×), because they can only remove
+   check time.
 
 ## Roadmap (v2 candidates)
 
-* **High-D arm search:** a better heuristic (a coarse C-space distance
-  field), bidirectional search, and coarse-to-fine resolution. Plus a
-  `NoPath` vs budget-out breakdown to tell disconnected C-space apart from
-  search difficulty.
+* **High-D arm search:** a better heuristic. The certified-box graph can
+  provide a coarse plan or distance field, and bidirectional search and
+  coarse-to-fine resolution are options. Plus a `NoPath` vs budget-out
+  breakdown to tell disconnected C-space apart from search difficulty.
+* **Search bookkeeping** (the measured bottleneck): a bucket/radix queue for
+  small integer `f` values, and fewer duplicate lazy entries.
+* **Obstacle index (ESDF/BVH):** makes check and oracle cost independent of
+  obstacle count.
 * **CBS** for optimal and complete MAPF. It reuses this core as the low-level
   planner.
 * **Anytime (ARA\*) and incremental (D\* Lite)** search, for replanning on board.

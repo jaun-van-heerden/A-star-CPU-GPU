@@ -1,0 +1,9 @@
+[package]
+name = "lazystar-certify"
+description = "Dimension-generic certified-box index that accelerates validity checks for any lazystar Problem."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lazystar = { path = "../lazystar" }

@@ -12,6 +12,7 @@
 //! Recommended policy: [`lazystar::Evaluation::Lazy`].
 
 use lazystar::{Cost, Problem};
+use lazystar_certify::{BoxDomain, Region};
 use std::f64::consts::{PI, TAU};
 
 /// Joint-index configuration.
@@ -102,6 +103,8 @@ pub struct ArmProblem<const D: usize> {
     trig: Vec<[f64; 2]>,
     /// Edge subdivisions per joint.
     samples: [u32; D],
+    /// Total link length from each joint to the tip.
+    reach: [f64; D],
 }
 
 // ---- 2D geometry ----------------------------------------------------------
@@ -125,7 +128,11 @@ pub(crate) fn pt_seg_d2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = sub(b, a);
     let ap = sub(p, a);
     let l2 = dot(ab, ab);
-    let t = if l2 > 0.0 { (dot(ap, ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if l2 > 0.0 {
+        (dot(ap, ab) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let d = [ap[0] - t * ab[0], ap[1] - t * ab[1]];
     dot(d, d)
 }
@@ -138,21 +145,32 @@ pub(crate) fn seg_seg_d2(p1: [f64; 2], p2: [f64; 2], q1: [f64; 2], q2: [f64; 2])
     let d2 = cross3(q1, q2, p2);
     let d3 = cross3(p1, p2, q1);
     let d4 = cross3(p1, p2, q2);
-    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
         return 0.0; // proper crossing
     }
-    pt_seg_d2(p1, q1, q2).min(pt_seg_d2(p2, q1, q2)).min(pt_seg_d2(q1, p1, p2)).min(pt_seg_d2(q2, p1, p2))
+    pt_seg_d2(p1, q1, q2)
+        .min(pt_seg_d2(p2, q1, q2))
+        .min(pt_seg_d2(q1, p1, p2))
+        .min(pt_seg_d2(q2, p1, p2))
 }
 
 impl<const D: usize> ArmProblem<D> {
     /// Build a problem. Panics on an inconsistent spec.
     pub fn new(spec: ArmSpec<D>, goal: ArmState<D>) -> Self {
         assert!(D >= 1, "need at least one link");
-        assert!(spec.resolution >= 4 && spec.resolution.is_multiple_of(2), "resolution must be even and >= 4");
+        assert!(
+            spec.resolution >= 4 && spec.resolution.is_multiple_of(2),
+            "resolution must be even and >= 4"
+        );
         assert!(spec.link_radius > 0.0, "link_radius must be > 0");
         for j in 0..D {
             let (lo, hi) = spec.limits[j];
-            assert!(lo <= hi && hi < spec.resolution, "joint {j}: bad limits {lo}..={hi}");
+            assert!(
+                lo <= hi && hi < spec.resolution,
+                "joint {j}: bad limits {lo}..={hi}"
+            );
             assert!(spec.lengths[j] > 0.0, "joint {j}: length must be > 0");
         }
         let res = spec.resolution as usize;
@@ -171,7 +189,16 @@ impl<const D: usize> ArmProblem<D> {
             *n = ((reach * step / spec.link_radius).ceil() as u32).max(1);
         }
         let half = spec.resolution as i64 / 2;
-        ArmProblem { spec, goal, step, half, trig, samples }
+        let reach = std::array::from_fn(|j| spec.lengths[j..].iter().sum());
+        ArmProblem {
+            spec,
+            goal,
+            step,
+            half,
+            trig,
+            samples,
+            reach,
+        }
     }
 
     /// The spec.
@@ -193,7 +220,11 @@ impl<const D: usize> ArmProblem<D> {
 
     #[inline]
     fn in_limits(&self, s: &ArmState<D>) -> bool {
-        (0..D).all(|j| s[j] < self.spec.resolution && (self.spec.wrap[j] || (s[j] >= self.spec.limits[j].0 && s[j] <= self.spec.limits[j].1)))
+        (0..D).all(|j| {
+            s[j] < self.spec.resolution
+                && (self.spec.wrap[j]
+                    || (s[j] >= self.spec.limits[j].0 && s[j] <= self.spec.limits[j].1))
+        })
     }
 
     /// World-frame link directions for an integer configuration (table lookup).
@@ -247,43 +278,111 @@ impl<const D: usize> ArmProblem<D> {
                 return true;
             }
         }
-        // Joint positions (stack array; D+1 points via start/end pairs).
+        !self.clear(dirs, &[0.0; D])
+    }
+
+    /// Whether every link, with its capsule radius inflated by `margin[i]`,
+    /// clears all obstacles and every non-adjacent link. With zero margins
+    /// this is the configuration check; with interval-FK margins it is the box
+    /// certificate. One routine serves both, so they cannot drift apart.
+    #[inline]
+    fn clear(&self, dirs: &[[f64; 2]; D], margin: &[f64; D]) -> bool {
+        let sp = &self.spec;
+        // Joint positions (stack arrays; link i runs a[i] → b[i]).
         let mut a = [[0.0; 2]; D];
         let mut b = [[0.0; 2]; D];
         let mut p = sp.base;
         for i in 0..D {
             a[i] = p;
-            p = [p[0] + sp.lengths[i] * dirs[i][0], p[1] + sp.lengths[i] * dirs[i][1]];
+            p = [
+                p[0] + sp.lengths[i] * dirs[i][0],
+                p[1] + sp.lengths[i] * dirs[i][1],
+            ];
             b[i] = p;
         }
         let r = sp.link_radius;
         // 2. Obstacles: every link, including the first.
         for c in &sp.circles {
-            let lim = (r + c.radius) * (r + c.radius);
             for i in 0..D {
-                if pt_seg_d2(c.center, a[i], b[i]) < lim {
-                    return true;
+                let lim = r + c.radius + margin[i];
+                if pt_seg_d2(c.center, a[i], b[i]) < lim * lim {
+                    return false;
                 }
             }
         }
         for w in &sp.walls {
-            let lim = (r + w.half_width) * (r + w.half_width);
             for i in 0..D {
-                if seg_seg_d2(a[i], b[i], w.a, w.b) < lim {
-                    return true;
+                let lim = r + w.half_width + margin[i];
+                if seg_seg_d2(a[i], b[i], w.a, w.b) < lim * lim {
+                    return false;
                 }
             }
         }
         // 3. Self-collision between non-adjacent capsules.
-        let lim = 4.0 * r * r;
         for i in 0..D {
             for j in i + 2..D {
-                if seg_seg_d2(a[i], b[i], a[j], b[j]) < lim {
-                    return true;
+                let lim = 2.0 * r + margin[i] + margin[j];
+                if seg_seg_d2(a[i], b[i], a[j], b[j]) < lim * lim {
+                    return false;
                 }
             }
         }
-        false
+        true
+    }
+
+    /// Continuous configuration check at fractional joint indices (for
+    /// trajectory checking and for testing the box certificate).
+    pub fn valid_at(&self, idx: &[f64; D]) -> bool {
+        let sp = &self.spec;
+        let in_limits = (0..D).all(|j| {
+            sp.wrap[j] || (idx[j] >= sp.limits[j].0 as f64 && idx[j] <= sp.limits[j].1 as f64)
+        });
+        in_limits && !self.collides(&self.dirs_f(idx), idx)
+    }
+
+    /// Interval-FK box certificate. See `docs/DESIGN.md` §6.
+    fn classify_box(&self, lo: &[i32; D], hi: &[i32; D]) -> Region {
+        let sp = &self.spec;
+        let res = sp.resolution as i32;
+        for j in 0..D {
+            let (l, h) = if sp.wrap[j] {
+                (0, res - 1)
+            } else {
+                (sp.limits[j].0 as i32, sp.limits[j].1 as i32)
+            };
+            if lo[j] < l || hi[j] > h {
+                return Region::Mixed; // outside the indexed range: no claim
+            }
+        }
+        // Fold limit on interior-angle intervals [lo·step, hi·step] ⊂ [0, 2π).
+        let (f, step) = (sp.fold_limit, self.step);
+        let interval = |i: usize| (lo[i] as f64 * step, hi[i] as f64 * step);
+        if (1..D).any(|i| {
+            let (a0, a1) = interval(i);
+            a1 < f || a0 > TAU - f
+        }) {
+            return Region::Blocked; // every configuration in the box is folded
+        }
+        if (1..D).any(|i| {
+            let (a0, a1) = interval(i);
+            a0 < f || a1 > TAU - f
+        }) {
+            return Region::Mixed;
+        }
+        // Centre configuration and per-link deviation bounds Eᵢ.
+        let c: [f64; D] = std::array::from_fn(|k| (lo[k] + hi[k]) as f64 / 2.0);
+        let mut margin = [0.0; D];
+        let (mut alpha, mut e) = (0.0, 0.0);
+        for i in 0..D {
+            alpha += step * (hi[i] - lo[i]) as f64 / 2.0; // max |Θᵢ − Θᵢᶜ|
+            e += sp.lengths[i] * alpha; // max displacement of any point on link i
+            margin[i] = e;
+        }
+        if self.clear(&self.dirs_f(&c), &margin) {
+            Region::Free
+        } else {
+            Region::Mixed
+        }
     }
 
     #[inline]
@@ -295,10 +394,16 @@ impl<const D: usize> ArmProblem<D> {
     /// Check the swept motion `from → to` (one joint, one step) using `n`
     /// subdivisions. The endpoints are not re-checked.
     fn edge_ok(&self, from: &ArmState<D>, to: &ArmState<D>, n: u32) -> bool {
-        let Some(j) = (0..D).find(|&j| from[j] != to[j]) else { return true };
+        let Some(j) = (0..D).find(|&j| from[j] != to[j]) else {
+            return true;
+        };
         debug_assert!((j + 1..D).all(|k| from[k] == to[k]), "edges move one joint");
         let res = self.spec.resolution;
-        let dir = if (from[j] + 1) % res == to[j] { 1.0 } else { -1.0 };
+        let dir = if (from[j] + 1) % res == to[j] {
+            1.0
+        } else {
+            -1.0
+        };
         let mut a = from.map(|v| v as f64);
         let base = a[j];
         for k in 1..n {
@@ -329,8 +434,14 @@ impl<const D: usize> ArmProblem<D> {
         for _ in 0..tries {
             let mut s = [0u16; D];
             for (j, v) in s.iter_mut().enumerate() {
-                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let (lo, hi) = if self.spec.wrap[j] { (0, self.spec.resolution - 1) } else { self.spec.limits[j] };
+                *seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let (lo, hi) = if self.spec.wrap[j] {
+                    (0, self.spec.resolution - 1)
+                } else {
+                    self.spec.limits[j]
+                };
                 *v = lo + ((*seed >> 33) % (hi - lo + 1) as u64) as u16;
             }
             if self.vertex_valid(&s) {
@@ -338,6 +449,44 @@ impl<const D: usize> ArmProblem<D> {
             }
         }
         None
+    }
+}
+
+/// Certified-box acceleration (interval forward kinematics) [FR-17].
+impl<const D: usize> BoxDomain<D> for ArmProblem<D> {
+    #[inline]
+    fn coords(&self, s: &ArmState<D>) -> Option<[i32; D]> {
+        Some(s.map(|v| v as i32))
+    }
+
+    fn root(&self) -> ([i32; D], [i32; D]) {
+        let sp = &self.spec;
+        let lo = std::array::from_fn(|j| if sp.wrap[j] { 0 } else { sp.limits[j].0 as i32 });
+        let hi = std::array::from_fn(|j| {
+            if sp.wrap[j] {
+                sp.resolution as i32 - 1
+            } else {
+                sp.limits[j].1 as i32
+            }
+        });
+        (lo, hi)
+    }
+
+    fn classify(&self, lo: &[i32; D], hi: &[i32; D]) -> Region {
+        self.classify_box(lo, hi)
+    }
+
+    /// Split the joint contributing most to the tip's deviation bound:
+    /// argmax of width × reach.
+    fn split_axis(&self, lo: &[i32; D], hi: &[i32; D]) -> usize {
+        let mut best = (0usize, -1.0f64);
+        for j in 0..D {
+            let score = (hi[j] - lo[j]) as f64 * self.reach[j];
+            if hi[j] > lo[j] && score > best.1 {
+                best = (j, score);
+            }
+        }
+        best.0
     }
 }
 

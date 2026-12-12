@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["lazystar", "lazystar-domains"]
+members = ["lazystar", "lazystar-certify", "lazystar-domains"]
 
 [workspace.package]
 version = "0.1.0"

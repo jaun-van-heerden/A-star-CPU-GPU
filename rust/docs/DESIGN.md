@@ -164,10 +164,107 @@ bounded. The start state is always validated, and an invalid start returns
   edge is subdivided into `⌈Rⱼ · step / r⌉` samples. Every intermediate
   configuration is then within `r/2` of a checked sample, so an obstacle within
   `r/2 + obstacle radius` of any intermediate link centreline is detected.
-* **Recommended policy:** Lazy, because the checks are about 100× more expensive
-  than an expansion.
+* **Recommended policy:** Lazy. It saves 5× the checks at 7 links.
+* **Correction from profiling (v1.1):** the v1 assumption that arm checks
+  dominate search time is false for native code. Lazy search spends
+  **64–81% of its time on bookkeeping** (open-list heap, state hash map) and
+  only 19–36% on validity checks. Each check costs 140–330 ns, and lazy mode
+  makes 3–9 heap pushes per expansion. Faster checks therefore have a hard
+  ceiling (about 1.2× at 5–7 links). The next levers are the open list and the
+  heuristic.
 
-## 6. Architecture decision records
+## 6. Certification layer (`lazystar-certify`) [FR-16 … FR-21]
+
+### Layering
+
+```
+lazystar  ←  lazystar-certify  ←  lazystar-domains
+(search)     (D-dim box tree,     (implements BoxDomain for the arm:
+              Certified<P>)        interval kinematics)
+```
+
+The core is untouched. `Certified<P, D>` is just another `Problem`. It wraps
+any `P: BoxDomain<D>` and answers `vertex_valid` / `edge_valid` from
+certified boxes where it can, delegating to `P` everywhere else.
+
+### Contract a domain implements
+
+```rust
+pub trait BoxDomain<const D: usize>: Problem {
+    fn coords(&self, s: &State) -> Option<[i32; D]>;   // state → grid point
+    fn root(&self) -> ([i32; D], [i32; D]);             // inclusive bounds
+    fn classify(&self, lo: &[i32; D], hi: &[i32; D]) -> Region; // Free | Blocked | Mixed
+    fn split_axis(&self, lo, hi) -> usize { longest side }      // optional
+}
+```
+
+`classify` must be **conservative** [FR-17]:
+* `Free`: every point of the *continuous* closed box `[lo, hi]` is valid.
+* `Blocked`: every grid point in the box is invalid.
+* `Mixed`: anything else, including "don't know".
+
+### The tree (k-d style, lazily refined) [FR-20]
+
+* Splits are binary, on one axis at a time, chosen by `split_axis`. Branching
+  is 2 for any `D`. A 2^D-way orthtree would branch 128 ways at `D = 7`, and
+  its equal-width boxes measured a median of one state per free box.
+* Nodes live in a `u32`-indexed arena. Classification happens on first
+  visit. A `Mixed` node splits only when a query descends into it, so the
+  tree grows where the search goes.
+* Refinement stops below `min_volume` grid points (classifying a tiny box
+  costs as much as checking its points) or at `max_nodes`. Below that, the
+  wrapper falls back to the base check.
+* The tree depends only on the environment, not on start or goal, so it can
+  be reused across queries (`Certified::with_tree` / `into_tree`).
+
+### Answering checks
+
+* **Vertex:** locate the point's leaf. `Free` → valid, `Blocked` → invalid,
+  otherwise use the base check.
+* **Edge:** valid if both endpoints are in the same `Free` leaf. That box is
+  convex and certified over its continuum, so the swept motion stays inside
+  [FR-19]. Otherwise use the base check.
+* Validity answers are identical to the base problem's, and the search order
+  is unchanged, so paths are identical too [FR-18].
+
+### Arm oracle: interval forward kinematics
+
+For a box of joint indices with centre `c` and half-widths `h`:
+
+* World angle `Θₘ` deviates from the centre by at most `αₘ = step·Σₖ≤ₘ hₖ`.
+  Since `|u(Θ) − u(Θc)| ≤ |Θ − Θc|` (a chord is no longer than its arc),
+  every point of link `i` stays within `Eᵢ = Σₘ≤ᵢ Lₘ·αₘ` of the
+  corresponding point on the centre-configuration link.
+* So the box is `Free` if the centre configuration clears every obstacle
+  by `r + rₒ + Eᵢ`, and every non-adjacent link pair by `2r + Eᵢ + Eⱼ`.
+  Each interior-angle interval must also lie within the fold limits, and the
+  box must lie within the joint limits.
+* It is `Blocked` if some interior-angle interval lies entirely inside the
+  fold zone.
+* The cost is one FK evaluation plus distance tests, about one vertex check.
+* `split_axis` picks the joint `j` that maximises `(hiⱼ − loⱼ)·Rⱼ`, where
+  `Rⱼ` is the reach from joint `j` to the tip. That is the joint
+  contributing most to the error bound at the tip, which yields exactly the
+  anisotropic boxes the measurement favoured.
+
+### Measured outcome (v1.1)
+
+* **Correct:** sound on every `Free` box probed, and paths identical in every
+  test and benchmark query.
+* **Certification rate:** 20–30% of check requests in the standard
+  obstacle course, up to 57% in open space.
+* **Speed:**
+  * Standard course (5 obstacles): **5–38% slower**. Checks are a minority of
+    search time, and tree descent costs more than the checks it saves.
+  * Cluttered maps (100–1600 obstacles): **1.23–1.32× faster** at 3 links and
+    **1.0–1.1×** at 5 links. The oracle's cost also grows with obstacle count,
+    and bookkeeping still dominates at 5 links.
+* **Verdict:** keep the layer (it is general, sound and transparent) as an
+  opt-in for expensive-check domains, such as 3D arms with mesh collision or
+  dense point clouds. Its larger potential is as a **coarse plan for the
+  heuristic** (DESIGN backlog), not as a check cache.
+
+## 7. Architecture decision records
 
 | ADR | Decision | Alternatives rejected | Rationale |
 |---|---|---|---|
@@ -178,4 +275,7 @@ bounded. The start state is always validated, and an invalid start returns
 | 005 | Nodes are referenced by `u32` index into an arena | `Rc` / `Box` pointers | Cache-friendly, half the size of a pointer, trivially resettable. Limits a query to 4.29 B nodes. |
 | 006 | A domain opts into dense indexing | Always hashed | Grids and space-time avoid hashing entirely, and the reset is O(1). |
 | 007 | The arm uses axis-only moves | `3^D − 1` diagonal moves (the Python version) | Linear rather than exponential fan-out, and the heuristic stays admissible. Multi-joint motion can be recovered by post-smoothing (v2). |
-| 008 | No batched or GPU validity in v1 | Batch interface on `Problem` | YAGNI: native checks cost about 100 ns, so profile before adding complexity. |
+| 008 | No batched or GPU validity in v1 | Batch interface on `Problem` | YAGNI: native checks cost 100–300 ns and are only 19–36% of search time (measured in v1.1). |
+| 009 | Certification is a separate crate, applied as a `Problem` wrapper | Region queries built into `Problem`, or a core feature flag | Keeps the core general and minimal [FR-16]. Any domain opts in by implementing one trait. |
+| 010 | k-d binary splits with a domain-chosen axis | 2^D-way orthtree (quadtree/octree generalised) | Branching stays constant in `D`, and boxes can be anisotropic. Measured: equal-width boxes compress to 1 state at 5–7 links, reach-scaled boxes to 195–585. |
+| 011 | Certify edges only inside a single `Free` box | Certify edges across adjacent `Free` boxes | Integer boxes leave continuous gaps (`hi`, `hi + 1`) between neighbours. The simplest sound rule comes first; measure what is lost. |

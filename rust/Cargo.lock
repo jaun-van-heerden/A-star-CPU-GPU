@@ -7,8 +7,16 @@ name = "lazystar"
 version = "0.1.0"
 
 [[package]]
+name = "lazystar-certify"
+version = "0.1.0"
+dependencies = [
+ "lazystar",
+]
+
+[[package]]
 name = "lazystar-domains"
 version = "0.1.0"
 dependencies = [
  "lazystar",
+ "lazystar-certify",
 ]
