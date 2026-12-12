@@ -6,6 +6,7 @@ with domains for robot arms, AGV fleets (space-time) and drone swarms.
 * [Requirements](docs/REQUIREMENTS.md): the domain analysis, plus FR/NFR IDs and how each is verified
 * [Design](docs/DESIGN.md): architecture, the algorithm, and the ADRs
 * [Benchmark results](bench/RESULTS.md)
+* [Arm study](bench/ARM_STUDY.md): ground-truth classification of 300 arm queries (connected, disconnected or unknown)
 * [Research survey](docs/RESEARCH.md): the literature behind the roadmap, with prioritised recommendations
 
 ```
@@ -64,6 +65,12 @@ python3 bench/py_compare.py                  # Python baseline (from the repo ro
 4. **High-D arms are limited by the heuristic, not the engine.** Optimal search
    solves only 2 of 12 random 5-link queries within 300 k expansions. Weighted
    A* gets to 5 of 12. This is the main open problem; see the roadmap.
+6. **Benchmark hygiene changes the story.** On 300 classified queries (arm
+   study), 70% of 5-link and 38% of 7-link queries are connected. Optimal
+   lazy A* solves about half of those, and w = 5 solves about 90%. A* spends
+   its checks at the obstacle boundary (0% certifiable at 7 links), so
+   clearance certificates are dropped for arms. The study also caught an
+   unsound swept-edge check, now fixed and proven conservative.
 5. **Native collision checks are no longer the bottleneck.** Profiling shows
    64–81% of arm search time goes to the open list and hash map. Certified
    boxes (a general D-dimensional index) are sound and transparent, but they
