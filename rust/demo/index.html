@@ -1,5 +1,5 @@
 <title>Lazy arm planner</title>
-<meta name="claude:search" content="An interactive robot-arm motion planner running a Rust A* engine compiled to WebAssembly. Drag obstacles and the arm's start and goal poses, switch between eager and lazy search, sub-arm heuristics and weighted A*, and watch the joint-space map of what the planner explored. A planning sandbox and configuration-space visualiser, like a robotics lab instrument.">
+<meta name="claude:search" content="An interactive motion-planning lab running a Rust A* engine compiled to WebAssembly. In the robot arm view, drag obstacles and poses, switch eager or lazy search, sub-arm heuristics, weighted A*, turn penalties and shortcut smoothing, and watch the joint-space map. In the AGV fleet view, warehouse robots plan collision-free in space and time to endless random targets. A planning sandbox like a robotics lab instrument.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -13,6 +13,7 @@
 :root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--panel:light-dark(#f6f6f7,#1d1f22);--ink:light-dark(#111214,#eceef1);--muted:light-dark(#5b5f66,#a2a7af);--line:light-dark(#c9ccd1,#33363b);--orange:#ff4f00;--blue:light-dark(#1f5fbf,#6aa4ff);--free:light-dark(#fbfbfc,#24272b);--blocked:light-dark(#c4c7cc,#3a3e44);--bad:light-dark(#b3261e,#ff6b5e)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 html,body{margin:0}
 body{background:var(--bg);color:var(--ink);font:16px/1.5 Geist,system-ui,sans-serif;overflow-x:clip}
 .wrap{max-width:1240px;margin:0 auto;padding-block:clamp(18px,3vw,36px);padding-left:max(4vw,16px,env(safe-area-inset-left,0px));padding-right:max(4vw,16px,env(safe-area-inset-right,0px))}
@@ -57,6 +58,11 @@ td.bar{width:38%;min-width:120px}
 tr.best td{font-weight:600}
 .note{font-size:13px;color:var(--muted);margin-top:14px}
 .busy{opacity:.6}
+.tabs{display:flex;gap:4px;margin-top:16px;border-bottom:1px solid var(--line)}
+.tabs a{font-size:15px;font-weight:600;color:var(--muted);text-decoration:none;padding:10px 14px;border-bottom:3px solid transparent;margin-bottom:-1px}
+.tabs a[aria-current=page]{color:var(--ink);border-bottom-color:var(--orange)}
+.fleetfig{position:relative;width:100%}
+.fleetfig canvas{display:block;width:100%;height:auto;border-radius:8px;cursor:pointer}
 @media(max-width:760px){.stage{grid-template-columns:minmax(0,1fr)}header{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -65,10 +71,15 @@ tr.best td{font-weight:600}
 <header>
   <div>
     <h1>Lazy arm planner</h1>
-    <p class="sub">The real lazystar Rust engine, compiled to WebAssembly. Drag the tips of the blue (start) and orange (goal) arms, drag obstacles, and watch what the planner explores in joint space.</p>
+    <p class="sub">The real lazystar Rust engine, compiled to WebAssembly: one search core driving a robot arm in joint space and a fleet of AGVs in space and time.</p>
   </div>
-  <div class="row"><button class="btn go" id="race">Race all planners</button><button class="btn" id="replay">Replay</button></div>
+  <div class="row" id="arm-actions"><button class="btn go" id="race">Race all planners</button><button class="btn" id="replay">Replay</button></div>
 </header>
+
+<nav class="tabs"><a href="#arm" id="tab-arm">Robot arm</a><a href="#fleet" id="tab-fleet">AGV fleet</a></nav>
+
+<section id="view-arm">
+<p class="sub">Drag the tips of the blue (start) and orange (goal) arms, drag obstacles, and watch what the planner explores in joint space.</p>
 
 <div class="read" id="read">
   <div class="st" id="r-status"><b>Loading…</b><span>result</span></div>
@@ -76,6 +87,7 @@ tr.best td{font-weight:600}
   <div><b id="r-exp">–</b><span>expansions</span></div>
   <div><b id="r-chk">–</b><span>collision checks</span></div>
   <div><b id="r-push">–</b><span>queue pushes / expansion</span></div>
+  <div><b id="r-turns">–</b><span>joint switches</span></div>
   <div><b id="r-sub">–</b><span>sub-arm states</span></div>
   <div><b id="r-ms">–</b><span>planning time</span></div>
 </div>
@@ -100,6 +112,8 @@ tr.best td{font-weight:600}
   <div class="ctl"><span class="lab">Collision checks</span><div class="seg" id="policy"></div></div>
   <div class="ctl"><span class="lab">Heuristic</span><div class="seg" id="heur"></div></div>
   <div class="ctl"><label for="w">Weighted A*: w = <span class="val" id="wv">1.0</span> <span id="wnote">(optimal)</span></label><input type="range" id="w" min="1" max="5" step="0.25" value="1"></div>
+  <div class="ctl"><label for="tp">Joint-switch penalty: <span class="val" id="tpv">off</span></label><input type="range" id="tp" min="0" max="40" step="5" value="0"></div>
+  <div class="ctl"><span class="lab">Motion</span><div class="seg" id="smooth"></div></div>
   <div class="ctl"><span class="lab">Poses</span><div class="row"><button class="btn" id="rand">Random interesting pair</button><button class="btn" id="swap">Swap</button></div></div>
 </div>
 
@@ -110,7 +124,35 @@ tr.best td{font-weight:600}
   </div>
 </section>
 
-<p class="note">How to read it. <b>Lazy</b> checks collisions only for states the search actually expands; <b>eager</b> checks every neighbour it generates. The <b>sub-arm heuristic</b> solves the problem exactly for the first K links (ignoring the rest) and uses that as a lower bound, so it steers around obstacles and can prove a query impossible before searching. <b>w &gt; 1</b> trades optimality for speed: the path is at most w× longer than the best. Try the trapped-base scene to see a proof of impossibility in zero expansions. Search budget: 300k expansions (150k for 4–5 links).</p>
+<p class="note">How to read it. <b>Lazy</b> checks collisions only for states the search actually expands; <b>eager</b> checks every neighbour it generates. The <b>sub-arm heuristic</b> solves the problem exactly for the first K links (ignoring the rest) and uses that as a lower bound, so it steers around obstacles and can prove a query impossible before searching. <b>w &gt; 1</b> trades optimality for speed: the path is at most w× longer than the best. Try the trapped-base scene to see a proof of impossibility in zero expansions. The <b>joint-switch penalty</b> makes every change of moving joint or direction cost extra, so the planner prefers long smooth sweeps (still optimal for the new cost). <b>Shortcut</b> smoothing then replaces staircases with straight multi-joint motions, each proven collision-free, played back with smooth acceleration. Search budget: 300k expansions (150k for 4–5 links).</p>
+</section>
+
+<section id="view-fleet" hidden>
+<p class="sub">Every robot gets a new random target the moment it arrives. Each replans in space <i>and</i> time around everyone else's reserved future, so robots wait, yield and detour instead of colliding. Click a robot to follow it.</p>
+<div class="read">
+  <div><b id="f-tick">–</b><span>ticks</span></div>
+  <div><b id="f-del">–</b><span>deliveries</span></div>
+  <div><b id="f-thr">–</b><span>deliveries / 100 ticks</span></div>
+  <div><b id="f-rep">–</b><span>replans</span></div>
+  <div><b id="f-wait">–</b><span>plans not found (robot waits)</span></div>
+  <div class="st ok"><b id="f-col">–</b><span>collisions (checked every tick)</span></div>
+  <div><b id="f-turn">–</b><span>turns / delivery</span></div>
+  <div><b id="f-ms">–</b><span>planning time / tick</span></div>
+</div>
+<div class="pane" style="margin-top:16px">
+  <h2>Warehouse floor <small id="f-sel">reserved future fades with time</small></h2>
+  <div class="fleetfig"><canvas id="fc" aria-label="Warehouse floor with planning robots"></canvas></div>
+  <div class="legend"><span><i style="background:var(--blocked)"></i>shelving</span><span><i style="background:var(--orange)"></i>robot and its reserved path</span><span><i style="background:var(--free);outline:1px solid var(--line)"></i>target ring</span></div>
+</div>
+<div class="controls">
+  <div class="ctl"><span class="lab">Floor</span><div class="seg" id="fmap"></div></div>
+  <div class="ctl"><label for="fn">Robots: <span class="val" id="fnv">24</span></label><input type="range" id="fn" min="4" max="80" step="1" value="24"></div>
+  <div class="ctl"><span class="lab">Turning</span><div class="seg" id="fturn"></div></div>
+  <div class="ctl"><label for="fs">Speed: <span class="val" id="fsv">8</span> ticks/s</label><input type="range" id="fs" min="1" max="30" step="1" value="8"></div>
+  <div class="ctl"><span class="lab">Simulation</span><div class="row"><button class="btn" id="fplay">Pause</button><button class="btn" id="fstep">Step</button><button class="btn" id="freset">New floor</button></div></div>
+</div>
+<p class="note">How it works. Robots plan one at a time in (cell, time) space with A*. Each search treats every other robot's remaining plan as a reservation: a cell taken at a given tick, a swap that would collide head-on, or a parking spot once a robot arrives. A robot that finds no plan within the horizon waits a tick and tries again, which is always safe because everyone planned around it standing still. The collision counter is an independent check of every pair of robots on every tick. <b>Smooth turns</b> charges extra for each change of heading, as a real AGV pays time to rotate.</p>
+</section>
 </div>
 
 <script>
@@ -125,12 +167,12 @@ const SCENES = {
   'Trapped base': () => ({ d: 3, start: [0, 36, 36], goal: [36, 36, 36], circles: [[0, 0.5, 0.03], [0, -0.5, 0.03]], walls: [] }),
   'Clutter': () => { let s = 7; const r = () => (s = s * 16807 % 2147483647) / 2147483647; const c = []; for (let i = 0; i < 22; i++) { const a = r() * 6.283, d = 1.25 + r() * 1.1; c.push([d * Math.cos(a), d * Math.sin(a), 0.05 + r() * 0.07]); } return { d: 4, start: null, goal: null, circles: c, walls: [] }; },
 };
-const S = { scene: 'Workcell', d: 3, lazy: true, k: 2, w: 1, start: [], goal: [], circles: [], walls: [], out: null, grid: null, t0: 0, ms: 0, drag: null, hover: -1 };
+const S = { scene: 'Workcell', d: 3, lazy: true, k: 2, w: 1, turn: 0, shortcut: true, start: [], goal: [], circles: [], walls: [], out: null, grid: null, t0: 0, ms: 0, drag: null, hover: -1 };
 let E = null;
 
 function req(o = {}) {
   const d = S.d;
-  return [d, RES, RAD, FOLD, (o.lazy ?? S.lazy) ? 1 : 0, o.w ?? S.w, o.k ?? S.k, o.events ?? 150000, d > 3 ? 150000 : 300000, ...LEN[d], ...S.start, ...S.goal, S.circles.length, ...S.circles.flat(), S.walls.length, ...S.walls.flat()];
+  return [d, RES, RAD, FOLD, (o.lazy ?? S.lazy) ? 1 : 0, o.w ?? S.w, o.k ?? S.k, o.events ?? 150000, d > 3 ? 150000 : 300000, ...LEN[d], ...S.start, ...S.goal, S.circles.length, ...S.circles.flat(), S.walls.length, ...S.walls.flat(), o.turn ?? S.turn, (o.shortcut ?? S.shortcut) ? 1 : 0];
 }
 function call(fn, r, arg) {
   const ip = E.input_ptr(); new Float64Array(E.memory.buffer, ip, r.length).set(r);
@@ -141,9 +183,29 @@ function call(fn, r, arg) {
 }
 const STATUS = ['Path found', 'No path exists', 'Start collides', 'Budget ran out', 'Timed out', 'Goal collides'];
 function parse(out) {
-  const d = S.d, n = out[9], ne = out[10];
-  const path = []; for (let i = 0; i < n; i++) path.push(Array.from(out.subarray(12 + i * d, 12 + (i + 1) * d)));
-  return { status: out[0], cost: out[1], exp: out[2], push: out[3], pops: out[4], stale: out[5], vchk: out[6], echk: out[7], sub: out[8], path, events: out.subarray(12 + n * d, 12 + n * d + ne * 3) };
+  const d = S.d, n = out[9], ne = out[10], ns = out[13], H = 14;
+  const rows = (off, k) => { const r = []; for (let i = 0; i < k; i++) r.push(Array.from(out.subarray(off + i * d, off + (i + 1) * d))); return r; };
+  const path = rows(H, n), smooth = rows(H + n * d + ne * 3, ns);
+  const o = { status: out[0], cost: out[1], exp: out[2], push: out[3], pops: out[4], stale: out[5], vchk: out[6], echk: out[7], sub: out[8], turns: out[12], path, smooth, events: out.subarray(H + n * d, H + n * d + ne * 3) };
+  o.motion = motion(o);
+  return o;
+}
+// Playback: straight segments (raw unit steps, or certified shortcut
+// segments) with ease-in/ease-out on each, so velocity is zero at corners.
+const wrapD = (a, b) => { let d = b - a; if (d > RES / 2) d -= RES; if (d < -RES / 2) d += RES; return d; };
+function motion(o) {
+  const pts = o.smooth.length > 1 ? o.smooth : o.path;
+  if (pts.length < 2) return null;
+  const dur = []; let total = 0;
+  for (let i = 1; i < pts.length; i++) { const m = Math.max(...pts[i].map((v, j) => Math.abs(wrapD(pts[i - 1][j], v)))); const t = 70 + 38 * m; dur.push(t); total += t; }
+  const k = Math.min(1, 6500 / total);
+  return { pts, dur: dur.map(t => t * k), total: total * k, eased: o.smooth.length > 1 };
+}
+function poseAt(m, ms) {
+  let i = 0, t = Math.max(0, ms);
+  while (i < m.dur.length - 1 && t > m.dur[i]) { t -= m.dur[i]; i++; }
+  let u = Math.min(1, t / m.dur[i]); if (m.eased) u = u * u * (3 - 2 * u);
+  return lerpCfg(m.pts[i], m.pts[i + 1], u);
 }
 
 // ---------- kinematics (same convention as the Rust crate) ----------
@@ -178,7 +240,8 @@ function readouts() {
   const o = S.out, st = $('r-status');
   st.querySelector('b').textContent = STATUS[o.status] || '\u2013';
   st.className = 'st' + (o.status === 0 ? ' ok' : '');
-  $('r-cost').textContent = o.status === 0 ? (o.cost / 10).toFixed(0) : '\u2013';
+  $('r-cost').textContent = o.status === 0 ? String(o.path.length - 1) : '\u2013';
+  $('r-turns').textContent = o.status === 0 ? String(o.turns) + (o.smooth.length > 1 ? ' \u2192 ' + (o.smooth.length - 2) : '') : '\u2013';
   $('r-exp').textContent = fmt(o.exp);
   $('r-chk').textContent = fmt(o.vchk + o.echk);
   $('r-push').textContent = o.exp ? (o.push / o.exp).toFixed(1) : '–';
@@ -221,13 +284,12 @@ function drawWS(now) {
   const ps = drawArm(g, v, S.start, sv[0] ? css('--blue') : css('--bad'), 0.45, lw);
   const pg = drawArm(g, v, S.goal, sv[1] ? css('--orange') : css('--bad'), 0.45, lw);
   for (const [p, col] of [[ps, css('--blue')], [pg, css('--orange')]]) { const t = p[p.length - 1]; g.strokeStyle = col; g.lineWidth = 2.5 * dpr; g.beginPath(); g.arc(t[0], t[1], 11 * dpr, 0, 7); g.stroke(); }
-  if (o && o.status === 0 && o.path.length > 1) {
-    const n = o.path.length, dur = Math.min(6000, Math.max(1500, n * 45)), reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const t = reduce ? 1 : Math.min(1, (now - S.t0 - 600) / dur);
+  if (o && o.status === 0 && o.motion) {
+    const m = o.motion, reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
     g.strokeStyle = css('--orange'); g.lineWidth = 1.5 * dpr; g.globalAlpha = 0.8; g.beginPath();
-    o.path.forEach((c, i) => { const q = toPx(v, fk(c)[S.d]); i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]); }); g.stroke(); g.globalAlpha = 1;
-    const f = Math.max(0, t) * (n - 1), i = Math.min(n - 2, Math.floor(f));
-    drawArm(g, v, lerpCfg(o.path[i], o.path[i + 1], f - i), css('--ink'), 1, lw);
+    for (let i = 0; i + 1 < m.pts.length; i++) for (let k = 0; k <= 10; k++) { const q = toPx(v, fk(lerpCfg(m.pts[i], m.pts[i + 1], k / 10))[S.d]); i || k ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]); }
+    g.stroke(); g.globalAlpha = 1;
+    drawArm(g, v, poseAt(m, reduce ? m.total : now - S.t0 - 600), css('--ink'), 1, lw);
   }
 }
 function drawCS(now) {
@@ -248,13 +310,111 @@ function drawCS(now) {
   }
   g.globalAlpha = 1;
   if (o.status === 0 && shown === ne) {
-    g.strokeStyle = css('--ink'); g.lineWidth = 2 * dpr; g.beginPath(); let prev = null;
-    for (const p of o.path) { const x = (p[0] + 0.5) * c, y = (RES - 0.5 - p[1]) * c; if (prev && (Math.abs(p[0] - prev[0]) > 1 || Math.abs(p[1] - prev[1]) > 1)) g.moveTo(x, y); else if (prev) g.lineTo(x, y); else g.moveTo(x, y); prev = p; }
-    g.stroke();
+    const line = (pts, width, col) => {
+      g.strokeStyle = col; g.lineWidth = width; g.beginPath(); let prev = null;
+      for (const p of pts) { const x = (p[0] + 0.5) * c, y = (RES - 0.5 - p[1]) * c; if (prev && (Math.abs(wrapD(prev[0], p[0])) !== Math.abs(p[0] - prev[0]) || Math.abs(wrapD(prev[1], p[1])) !== Math.abs(p[1] - prev[1]))) g.moveTo(x, y); else if (prev) g.lineTo(x, y); else g.moveTo(x, y); prev = p; }
+      g.stroke();
+    };
+    line(o.path, 1.5 * dpr, css('--ink'));
+    if (o.smooth.length > 1) line(o.smooth, 3 * dpr, css('--blue'));
   }
   for (const [p, col] of [[S.start, css('--blue')], [S.goal, css('--orange')]]) { g.strokeStyle = col; g.lineWidth = 3 * dpr; g.beginPath(); g.arc((p[0] + 0.5) * c, (RES - 0.5 - p[1]) * c, 7 * dpr, 0, 7); g.stroke(); }
 }
-function frame(now) { resolveColors(); drawWS(now); drawCS(now); requestAnimationFrame(frame); }
+function frame(now) {
+  resolveColors();
+  if (!$('view-arm').hidden) { drawWS(now); drawCS(now); }
+  if (!$('view-fleet').hidden) fleetFrame(now);
+  requestAnimationFrame(frame);
+}
+
+// ---------- AGV fleet ----------
+const fc = $('fc');
+const MAPS = [[36, 22, 'Warehouse'], [32, 20, 'Open floor'], [32, 21, 'Corridors']];
+const PAL = ['#ff4f00', '#1f5fbf', '#0f9d76', '#b4258a', '#c68a00', '#5b4bd6', '#d2453d', '#2a8fbd'];
+const F = { inited: false, map: 0, n: 24, turn: 0, speed: 8, playing: true, seed: 1, w: 0, h: 0, blocked: null, prev: null, cur: null, tickT: 0, sel: -1, ms: 0 };
+function fleetState(out) {
+  const st = { tick: out[0], del: out[1], rep: out[2], fail: out[3], exp: out[4], col: out[5], turns: out[6], agents: [] };
+  let i = 8;
+  for (let a = 0; a < out[7]; a++) { const k = out[i + 3]; st.agents.push({ pos: out[i], tgt: out[i + 1], del: out[i + 2], plan: Array.from(out.subarray(i + 4, i + 4 + k)) }); i += 4 + k; }
+  return st;
+}
+function fleetInit() {
+  const [w, h] = MAPS[F.map];
+  const g = call('fleet_init', [w, h, F.map, F.n, 96, F.turn, F.seed]);
+  F.w = g[0]; F.h = g[1]; F.blocked = g.slice(2);
+  F.cur = fleetState(call('fleet_step', [], 0)); F.prev = F.cur; F.tickT = performance.now(); F.inited = true; F.sel = -1; F.ms = 0;
+  fleetReadouts(); fleetControls();
+}
+function fleetTick() {
+  const t = performance.now();
+  F.prev = F.cur; F.cur = fleetState(call('fleet_step', [], 1));
+  F.ms = F.ms ? 0.9 * F.ms + 0.1 * (performance.now() - t) : performance.now() - t;
+  F.tickT = performance.now(); fleetReadouts();
+}
+function fleetReadouts() {
+  const c = F.cur;
+  $('f-tick').textContent = fmt(c.tick); $('f-del').textContent = fmt(c.del);
+  $('f-thr').textContent = c.tick ? (100 * c.del / c.tick).toFixed(1) : '\u2013';
+  $('f-rep').textContent = fmt(c.rep); $('f-wait').textContent = fmt(c.fail);
+  $('f-col').textContent = String(c.col); $('f-col').parentElement.className = 'st' + (c.col ? '' : ' ok');
+  $('f-turn').textContent = c.del ? (c.turns / c.del).toFixed(1) : '\u2013';
+  $('f-ms').textContent = F.ms < 10 ? F.ms.toFixed(2) + ' ms' : Math.round(F.ms) + ' ms';
+  const a = F.sel >= 0 && c.agents[F.sel];
+  $('f-sel').textContent = a ? `robot ${F.sel + 1} \u00b7 ${a.del} deliveries \u00b7 reserved ${a.plan.length - 1} ticks ahead` : 'reserved future fades with time';
+}
+function fleetFrame(now) {
+  if (!F.inited) return;
+  if (F.playing && now - F.tickT >= 1000 / F.speed) fleetTick();
+  const r = fc.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
+  const W = Math.round(r.width * dpr), H = Math.round(r.width * dpr * F.h / F.w);
+  if (fc.width !== W || fc.height !== H) { fc.width = W; fc.height = H; }
+  const g = fc.getContext('2d'), c = W / F.w;
+  g.fillStyle = css('--free'); g.fillRect(0, 0, W, H);
+  g.fillStyle = css('--blocked');
+  for (let i = 0; i < F.w * F.h; i++) if (F.blocked[i]) g.fillRect((i % F.w) * c + 1, Math.floor(i / F.w) * c + 1, c - 2, c - 2);
+  const xy = cell => [(cell % F.w + 0.5) * c, (Math.floor(cell / F.w) + 0.5) * c];
+  let u = Math.min(1, (now - F.tickT) / (1000 / F.speed)); u = u * u * (3 - 2 * u);
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches; if (reduce) u = 1;
+  F.cur.agents.forEach((a, i) => {
+    const col = PAL[i % PAL.length], sel = i === F.sel, p0 = xy(F.prev.agents[i]?.pos ?? a.pos), p1 = xy(a.pos);
+    const x = p0[0] + (p1[0] - p0[0]) * u, y = p0[1] + (p1[1] - p0[1]) * u;
+    // Reserved future: the space-time tube projected onto the floor, fading with time.
+    g.lineCap = 'round'; g.lineJoin = 'round'; g.strokeStyle = col; g.lineWidth = (sel ? 4 : 2.2) * dpr;
+    let prev = [x, y];
+    a.plan.slice(1).forEach((cell, k) => { const q = xy(cell); g.globalAlpha = (sel ? 0.9 : 0.55) * (1 - k / (a.plan.length + 2)); g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(q[0], q[1]); g.stroke(); prev = q; });
+    g.globalAlpha = 1;
+    const t = xy(a.tgt); g.strokeStyle = col; g.lineWidth = 2 * dpr; g.beginPath(); g.arc(t[0], t[1], c * 0.28, 0, 7); g.stroke();
+    const waiting = a.plan.length > 1 && a.plan[1] === a.pos;
+    g.fillStyle = col; g.beginPath(); g.arc(x, y, c * (sel ? 0.42 : 0.36), 0, 7); g.fill();
+    if (waiting) { g.strokeStyle = css('--ink'); g.lineWidth = 1.5 * dpr; g.beginPath(); g.arc(x, y, c * 0.5, 0, 7); g.stroke(); }
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+    if (dx || dy) { const L = Math.hypot(dx, dy); g.fillStyle = css('--panel'); g.beginPath(); g.arc(x + dx / L * c * 0.18, y + dy / L * c * 0.18, c * 0.09, 0, 7); g.fill(); }
+  });
+}
+function fleetControls() {
+  seg('fmap', MAPS.map((m, i) => [i, m[2]]), F.map, v => { F.map = +v; fleetInit(); });
+  seg('fturn', [[0, 'Free turning'], [15, 'Smooth turns']], F.turn, v => { F.turn = +v; fleetInit(); });
+  $('fplay').textContent = F.playing ? 'Pause' : 'Play';
+}
+$('fn').oninput = e => { $('fnv').textContent = e.target.value; };
+$('fn').onchange = e => { F.n = +e.target.value; fleetInit(); };
+$('fs').oninput = e => { F.speed = +e.target.value; $('fsv').textContent = e.target.value; };
+$('fplay').onclick = () => { F.playing = !F.playing; fleetControls(); };
+$('fstep').onclick = () => { F.playing = false; fleetControls(); fleetTick(); };
+$('freset').onclick = () => { F.seed++; fleetInit(); };
+fc.addEventListener('click', e => {
+  const r = fc.getBoundingClientRect(), cx = (e.clientX - r.left) / r.width * F.w, cy = (e.clientY - r.top) / r.height * F.h;
+  let best = -1, bd = 1.2;
+  F.cur.agents.forEach((a, i) => { const d = Math.hypot(a.pos % F.w + 0.5 - cx, Math.floor(a.pos / F.w) + 0.5 - cy); if (d < bd) { bd = d; best = i; } });
+  F.sel = best === F.sel ? -1 : best; fleetReadouts();
+});
+function route() {
+  const fleet = location.hash === '#fleet';
+  $('view-arm').hidden = fleet; $('view-fleet').hidden = !fleet; $('arm-actions').hidden = fleet;
+  $('tab-arm').setAttribute('aria-current', fleet ? 'false' : 'page'); $('tab-fleet').setAttribute('aria-current', fleet ? 'page' : 'false');
+  if (fleet && E && !F.inited) fleetInit();
+}
+window.addEventListener('hashchange', route);
 
 // ---------- interaction ----------
 function validate() { S.valid = Array.from(call('validate', req())).slice(0, 2); }
@@ -295,6 +455,7 @@ function controls() {
   seg('links', [2, 3, 4, 5].map(n => [n, n]), S.d, v => { S.d = +v; S.k = Math.min(S.k, S.d - 1); randomPair(); controls(); });
   seg('policy', [[1, 'Lazy'], [0, 'Eager']], S.lazy ? 1 : 0, v => { S.lazy = v === '1'; controls(); replanSoon(true); });
   seg('heur', [[0, 'Manhattan'], [1, 'Sub-arm K=1', S.d < 2], [2, 'K=2', S.d < 3], [3, 'K=3', S.d < 4]], S.k, v => { S.k = +v; controls(); replanSoon(true); });
+  seg('smooth', [[0, 'Raw steps'], [1, 'Shortcut']], S.shortcut ? 1 : 0, v => { S.shortcut = v === '1'; controls(); replanSoon(true); });
 }
 function loadScene(name) {
   const sc = SCENES[name](); S.scene = name; S.d = sc.d; S.circles = sc.circles; S.walls = sc.walls; S.k = Math.min(S.k || 2, S.d - 1);
@@ -315,6 +476,7 @@ function randomPair() {
 }
 
 $('w').oninput = e => { S.w = +e.target.value; $('wv').textContent = S.w.toFixed(2).replace(/0$/, ''); $('wnote').textContent = S.w === 1 ? '(optimal)' : `(\u2264 ${S.w}\u00d7 optimal)`; replanSoon(true); };
+$('tp').oninput = e => { S.turn = +e.target.value; $('tpv').textContent = S.turn ? S.turn / 10 + ' steps' : 'off'; replanSoon(true); };
 $('rand').onclick = () => randomPair();
 $('swap').onclick = () => { [S.start, S.goal] = [S.goal, S.start]; validate(); plan(); };
 $('replay').onclick = () => { S.t0 = performance.now(); };
@@ -328,11 +490,11 @@ $('race').onclick = () => {
     if (i === combos.length) {
       const optimal = res.filter(r => r.o.w === 1 && r.status === 0).map(r => r.cost), opt = optimal.length ? Math.min(...optimal) : null;
       const maxE = Math.max(1, ...res.map(r => r.exp)), fastest = Math.min(...res.filter(r => r.status <= 1).map(r => r.ms));
-      rows.innerHTML = res.map(r => `<tr class="${r.ms === fastest ? 'best' : ''}"><td>${r.name}</td><td>${STATUS[r.status]}</td><td>${r.status === 0 ? (r.cost / 10).toFixed(0) + (opt && r.cost > opt ? ` (${(r.cost / opt).toFixed(2)}\u00d7)` : '') : '\u2013'}</td><td>${fmt(r.exp)}</td><td class="bar"><div class="b" style="width:${(100 * Math.log1p(r.exp) / Math.log1p(maxE)).toFixed(1)}%"></div></td><td>${fmt(r.chk)}</td><td>${r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms)} ms</td></tr>`).join('');
+      rows.innerHTML = res.map(r => `<tr class="${r.ms === fastest ? 'best' : ''}"><td>${r.name}</td><td>${STATUS[r.status]}</td><td>${r.status === 0 ? r.len + (opt && r.cost > opt ? ` (${(r.cost / opt).toFixed(2)}\u00d7)` : '') : '\u2013'}</td><td>${fmt(r.exp)}</td><td class="bar"><div class="b" style="width:${(100 * Math.log1p(r.exp) / Math.log1p(maxE)).toFixed(1)}%"></div></td><td>${fmt(r.chk)}</td><td>${r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms)} ms</td></tr>`).join('');
       $('race-note').textContent = 'bold = fastest · bars on a log scale'; return;
     }
     const [name, o] = combos[i], t = performance.now(), out = parse(call('solve', req({ ...o, events: 0 })));
-    res.push({ name, o, status: out.status, cost: out.cost, exp: out.exp, chk: out.vchk + out.echk, ms: performance.now() - t });
+    res.push({ name, o, status: out.status, cost: out.cost, len: out.path.length - 1, exp: out.exp, chk: out.vchk + out.echk, ms: performance.now() - t });
     rows.insertAdjacentHTML('beforeend', `<tr><td>${name}</td><td colspan="6">${STATUS[out.status]} · ${fmt(out.exp)} expansions</td></tr>`);
     setTimeout(() => step(i + 1), 16);
   };
@@ -345,6 +507,7 @@ $('race').onclick = () => {
     const { instance } = await WebAssembly.instantiate(buf, {});
     E = instance.exports;
     loadScene('Workcell');
+    route();
     requestAnimationFrame(frame);
   } catch (err) {
     $('r-status').querySelector('b').textContent = 'Engine failed to load';

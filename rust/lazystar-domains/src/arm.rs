@@ -684,8 +684,13 @@ trait LowerBound<const K: usize> {
     fn work(&self) -> u64;
 }
 
-/// Tuning switches for the sub-arm heuristic (defaults: all on). Exposed
-/// for ablation benchmarks; every combination gives identical distances.
+/// Tuning switches for the sub-arm heuristic. Every combination gives
+/// identical distances (tested against brute-force Dijkstra).
+///
+/// Measured medians on solved 5-/7-link queries: early-out only 14.5/21.2 ms;
+/// with lazy edges **9.2/14.9 ms** (the default); adding the hierarchy
+/// 10.2/14.8 ms, so it is off by default. The pre-optimisation baseline was
+/// 196/39 ms.
 #[derive(Clone, Copy, Debug)]
 pub struct SubArmOptions {
     /// Guide each level's backward search with the exact distance of the
@@ -698,7 +703,7 @@ pub struct SubArmOptions {
 
 impl Default for SubArmOptions {
     fn default() -> Self {
-        SubArmOptions { hierarchical: true, lazy_edges: true }
+        SubArmOptions { hierarchical: false, lazy_edges: true }
     }
 }
 
