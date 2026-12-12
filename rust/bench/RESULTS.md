@@ -7,53 +7,86 @@ Machine: 4-core cloud container, rustc 1.97.0, single-threaded.
 
 | grid | index | time (ms) | expansions | Mexp/s | path cost |
 |---|---|---:|---:|---:|---:|
-| 256² | dense | 4.0 | 23542 | 5.8 | 4238 |
-| 256² | hashed | 4.1 | 23542 | 5.8 | 4238 |
-| 1024² | dense | 67.1 | 338593 | 5.0 | 16776 |
-| 1024² | hashed | 87.9 | 338593 | 3.9 | 16776 |
-| 2048² | dense | 293.7 | 1366782 | 4.7 | 33518 |
-| 2048² | hashed | 436.4 | 1366782 | 3.1 | 33518 |
+| 256² | dense | 4.1 | 23542 | 5.7 | 4238 |
+| 256² | hashed | 4.4 | 23542 | 5.3 | 4238 |
+| 1024² | dense | 69.1 | 338593 | 4.9 | 16776 |
+| 1024² | hashed | 100.5 | 338593 | 3.4 | 16776 |
+| 2048² | dense | 306.9 | 1366782 | 4.5 | 33518 |
+| 2048² | hashed | 575.5 | 1366782 | 2.4 | 33518 |
 
 ## 2. Robot arm: 5° resolution, 3 discs + 2 walls, random valid start/goal pairs
 
-Budget: 300k expansions per query. Time/expansions/checks are means over solved queries;
-'all (ms)' is the mean over all queries including budget-outs.
+Budget: 300k expansions per query. time / expansions / base checks are means over solved queries.
+'base checks' = expensive geometry checks actually run (certified answers excluded).
+'certified' = share of check requests answered by the box tree; 'oracle' = box classifications per query.
+'all (ms)' = mean over all queries including budget-outs. 'warm' reuses one tree across the query set.
 
-| links | policy | solved | time (ms) | expansions | checks | all (ms) | ns / vertex check | free space |
+| links | policy | solved | time (ms) | expansions | base checks | certified | oracle | all (ms) |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|
-| 3 | eager | 20/20 | 23.37 | 19820 | 49667 | 23.4 | 90 | 49% |
-| 3 | lazy | 20/20 | 20.15 | 19820 | 43998 | 20.2 | 90 | 49% |
-| 3 | lazy w=2 | 20/20 | 10.62 | 11028 | 24461 | 10.6 | 90 | 49% |
-| 3 | lazy w=5 | 20/20 | 5.35 | 6157 | 13757 | 5.4 | 90 | 49% |
-| 5 | eager | 2/12 | 1.56 | 216 | 3224 | 1292.8 | 155 | 36% |
-| 5 | lazy | 2/12 | 0.38 | 216 | 519 | 1060.4 | 155 | 36% |
-| 5 | lazy w=2 | 4/12 | 81.83 | 34532 | 88196 | 887.0 | 155 | 36% |
-| 5 | lazy w=5 | 5/12 | 56.15 | 26992 | 70189 | 687.3 | 155 | 36% |
-| 7 | eager | 2/8 | 71.82 | 6678 | 89926 | 2645.0 | 340 | 22% |
-| 7 | lazy | 2/8 | 18.62 | 6678 | 18610 | 867.8 | 340 | 22% |
-| 7 | lazy w=2 | 4/8 | 280.68 | 66822 | 160208 | 935.2 | 340 | 22% |
-| 7 | lazy w=5 | 4/8 | 266.40 | 58880 | 146056 | 919.2 | 340 | 22% |
+| 3 | eager | 20/20 | 24.99 | 19820 | 49667 | – | – | 25.0 |
+| 3 | lazy | 20/20 | 22.21 | 19820 | 43998 | – | – | 22.2 |
+| 3 | lazy+cert cold | 20/20 | 24.90 | 19820 | 32830 | 25% | 3437 | 24.9 |
+| 3 | lazy+cert warm | 20/20 | 25.25 | 19820 | 32830 | 25% | 1321 | 25.3 |
+| 3 | lazy w=2 | 20/20 | 11.77 | 11028 | 24461 | – | – | 11.8 |
+| 3 | lazy w=2 +cert warm | 20/20 | 12.94 | 11028 | 18700 | 24% | 1144 | 12.9 |
+| 3 | lazy w=5 | 20/20 | 5.78 | 6157 | 13757 | – | – | 5.8 |
+| 3 | lazy w=5 +cert warm | 20/20 | 6.57 | 6157 | 10582 | 23% | 933 | 6.6 |
+| 3 | *ns per vertex check: 89; free space: 49%* | | | | | | | |
+| 5 | eager | 2/12 | 1.68 | 216 | 3224 | – | – | 1396.0 |
+| 5 | lazy | 2/12 | 0.38 | 216 | 519 | – | – | 1012.8 |
+| 5 | lazy+cert cold | 2/12 | 0.63 | 216 | 478 | 30% | 61128 | 1278.7 |
+| 5 | lazy+cert warm | 2/12 | 0.56 | 216 | 478 | 30% | 60516 | 1344.8 |
+| 5 | lazy w=2 | 4/12 | 88.89 | 34532 | 88196 | – | – | 926.0 |
+| 5 | lazy w=2 +cert warm | 4/12 | 100.38 | 34532 | 61810 | 31% | 65382 | 996.9 |
+| 5 | lazy w=5 | 5/12 | 53.60 | 26992 | 70189 | – | – | 571.2 |
+| 5 | lazy w=5 +cert warm | 5/12 | 70.97 | 26992 | 60464 | 30% | 63520 | 698.0 |
+| 5 | *ns per vertex check: 166; free space: 36%* | | | | | | | |
+| 7 | eager | 2/8 | 73.33 | 6678 | 89926 | – | – | 2535.8 |
+| 7 | lazy | 2/8 | 16.34 | 6678 | 18610 | – | – | 709.1 |
+| 7 | lazy+cert cold | 2/8 | 18.93 | 6678 | 13215 | 30% | 105480 | 856.4 |
+| 7 | lazy+cert warm | 2/8 | 19.63 | 6678 | 13215 | 22% | 98500 | 852.6 |
+| 7 | lazy w=2 | 4/8 | 241.28 | 66822 | 160208 | – | – | 792.9 |
+| 7 | lazy w=2 +cert warm | 4/8 | 327.55 | 66822 | 144644 | 21% | 98088 | 972.0 |
+| 7 | lazy w=5 | 4/8 | 204.44 | 58880 | 146056 | – | – | 804.2 |
+| 7 | lazy w=5 +cert warm | 4/8 | 312.49 | 58880 | 137292 | 19% | 96015 | 940.4 |
+| 7 | *ns per vertex check: 246; free space: 22%* | | | | | | | |
+
+## 2b. Certified boxes on cluttered maps (where collision checks are expensive)
+
+Small discs in a ring around the arm (point-cloud-like). Lazy A*, 150k expansion budget,
+10 queries, one box tree reused across queries. Paths are asserted identical.
+
+| links | obstacles | solved | lazy (ms) | lazy+cert warm (ms) | speedup | certified |
+|---:|---:|---:|---:|---:|---:|---:|
+| 3 | 5 | 10/10 | 12.5 | 10.0 | 1.25× | 57% |
+| 3 | 100 | 10/10 | 57.9 | 46.9 | 1.23× | 39% |
+| 3 | 400 | 10/10 | 141.8 | 113.8 | 1.25× | 28% |
+| 3 | 1600 | 10/10 | 613.6 | 463.4 | 1.32× | 31% |
+| 5 | 5 | 5/10 | 234.1 | 237.4 | 0.99× | 29% |
+| 5 | 100 | 5/10 | 384.6 | 382.7 | 1.00× | 28% |
+| 5 | 400 | 4/10 | 785.0 | 741.6 | 1.06× | 32% |
+| 5 | 1600 | 3/10 | 3296.7 | 2997.3 | 1.10× | 33% |
 
 ## 3. AGV fleet: warehouse with shelf rows, prioritised space-time planning
 
 | grid | agents | total (ms) | per agent (ms) | expansions | makespan | sum of costs | conflicts |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 64×48 | 40 | 6.1 | 0.15 | 4320 | 108 | 4280 | 0 |
-| 128×96 | 80 | 34.0 | 0.42 | 17600 | 220 | 17520 | 0 |
-| 128×96 | 160 | 156.5 | 0.98 | 512048 | 220 | 33512 | 0 |
+| 64×48 | 40 | 5.6 | 0.14 | 4320 | 108 | 4280 | 0 |
+| 128×96 | 80 | 32.4 | 0.41 | 17600 | 220 | 17520 | 0 |
+| 128×96 | 160 | 146.2 | 0.91 | 512048 | 220 | 33512 | 0 |
 
 ## 4. Drone swarm: 26-connected voxels, radius 1 (≥ 2 voxels apart), pillar field
 
 | volume | drones | total (ms) | per drone (ms) | expansions | makespan | conflicts |
 |---|---:|---:|---:|---:|---:|---:|
-| 32×32×12 | 16 | 53.7 | 3.35 | 10049 | 34 | 0 |
-| 48×48×16 | 24 | 160.8 | 6.70 | 15862 | 49 | 0 |
-| 64×64×16 | 32 | 476.1 | 14.88 | 92444 | 67 | 0 |
+| 32×32×12 | 16 | 52.3 | 3.27 | 10049 | 34 | 0 |
+| 48×48×16 | 24 | 159.4 | 6.64 | 15862 | 49 | 0 |
+| 64×64×16 | 32 | 473.5 | 14.80 | 92444 | 67 | 0 |
 
 ## 5. Python baseline (robot_arm.ArmConfiguration.self_intersect)
 
 | links | Python ns / check |
 |---:|---:|
-| 3 | 16,193 |
-| 5 | 23,666 |
-| 7 | 26,882 |
+| 3 | 16,208 |
+| 5 | 24,804 |
+| 7 | 26,532 |
