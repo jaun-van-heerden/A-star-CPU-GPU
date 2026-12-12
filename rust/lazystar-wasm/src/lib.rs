@@ -21,6 +21,9 @@ use lazystar::{Config, Cost, Evaluation, Problem, Searcher, Status, Weight};
 use lazystar_domains::arm::{ArmProblem, ArmSpec, ArmState, Circle, SubArmHeuristic, Wall};
 use lazystar_domains::fleet::{Fleet, FleetConfig};
 use lazystar_domains::grid2d::{Connectivity, Grid2D};
+use lazystar_domains::mapf::{find_conflicts, plan_prioritized, Agent, MapfConfig};
+use lazystar_domains::spatial::SpatialGraph;
+use lazystar_domains::voxel3d::Voxel3D;
 use lazystar_domains::smooth::{count_turns, TurnPenalty};
 use std::cell::RefCell;
 
@@ -28,6 +31,7 @@ thread_local! {
     static INPUT: RefCell<Vec<f64>> = RefCell::new(vec![0.0; 4096]);
     static OUTPUT: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     static FLEET: RefCell<Option<Fleet>> = const { RefCell::new(None) };
+    static SWARM: RefCell<Option<Swarm>> = const { RefCell::new(None) };
 }
 
 /// Request buffer (4096 `f64`s).
@@ -477,7 +481,7 @@ pub extern "C" fn fleet_init() -> i32 {
         return -1;
     }
     let g = floor(w, h, v[2] as u32, v[6] as u64);
-    let blocked: Vec<f64> = (0..w * h).map(|c| f64::from(u8::from(!lazystar_domains::spatial::SpatialGraph::is_free(&g, c)))).collect();
+    let blocked: Vec<f64> = (0..w * h).map(|c| f64::from(u8::from(!g.is_free(c)))).collect();
     let cfg = FleetConfig { horizon: (v[4] as u32).max(8), turn_penalty: v[5].max(0.0) as Cost, ..FleetConfig::default() };
     let fleet = Fleet::new(g, v[3] as usize, v[6] as u64, cfg);
     FLEET.with(|f| *f.borrow_mut() = Some(fleet));
@@ -508,6 +512,262 @@ pub extern "C" fn fleet_step(ticks: u32) -> i32 {
         }
         Some(out)
     });
+    match out {
+        Some(o) => {
+            OUTPUT.with(|b| *b.borrow_mut() = o);
+            0
+        }
+        None => -1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drone swarm: formation flight in 3D space-time with separation
+// ---------------------------------------------------------------------------
+
+/// Drones keep at least `RADIUS + 1` voxels apart (Chebyshev).
+const RADIUS: u32 = 1;
+
+/// A swarm in a voxel city.
+pub struct Swarm {
+    v: Voxel3D,
+    /// Buildings as `[x0, y0, z0, x1, y1, z1]` (inclusive voxels).
+    boxes: Vec<[u32; 6]>,
+    /// Current voxel of each drone.
+    pos: Vec<u32>,
+    seed: u64,
+}
+
+impl Swarm {
+    fn rand(&mut self, n: u64) -> u64 {
+        self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.seed >> 33) % n.max(1)
+    }
+
+    /// Chebyshev distance between two voxels.
+    fn cheb(&self, a: u32, b: u32) -> u32 {
+        let (a, b) = (self.v.coords(a), self.v.coords(b));
+        a.0.abs_diff(b.0).max(a.1.abs_diff(b.1)).max(a.2.abs_diff(b.2))
+    }
+
+    /// Add `cand` cells (in order) that are free and well separated, until
+    /// `n` are chosen; top up with random free cells if the shape is short.
+    fn pick(&mut self, cand: Vec<(f64, f64, f64)>, n: usize) -> Vec<u32> {
+        let (nx, ny, nz) = self.v.dims();
+        let mut out: Vec<u32> = Vec::with_capacity(n);
+        let ok = |s: &Swarm, out: &Vec<u32>, c: u32| s.v.is_free(c) && out.iter().all(|&o| s.cheb(o, c) > RADIUS);
+        for (x, y, z) in cand {
+            if out.len() == n {
+                break;
+            }
+            let (x, y, z) = (x.round(), y.round(), z.round());
+            if x < 0.0 || y < 0.0 || z < 0.0 || x >= nx as f64 || y >= ny as f64 || z >= nz as f64 {
+                continue;
+            }
+            let c = self.v.cell(x as u32, y as u32, z as u32);
+            if ok(self, &out, c) {
+                out.push(c);
+            }
+        }
+        let mut guard = 0;
+        while out.len() < n && guard < 200_000 {
+            guard += 1;
+            let c = self.rand(self.v.num_cells() as u64) as u32;
+            if ok(self, &out, c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Formation slots for `shape`: 0 land (pad), 1 ring, 2 sphere,
+    /// 3 helix, 4 wall, 5 scatter.
+    fn formation(&mut self, shape: u32) -> Vec<u32> {
+        let n = self.pos.len();
+        let (nx, ny, nz) = self.v.dims();
+        let (cx, cy, cz) = ((nx as f64 - 1.0) / 2.0, (ny as f64 - 1.0) / 2.0, (nz as f64 - 1.0) / 2.0);
+        let tau = std::f64::consts::TAU;
+        let m = 8 * n.max(8);
+        let cand: Vec<(f64, f64, f64)> = match shape {
+            0 => {
+                // Landing pad: floor rows, spacing 2, from one corner.
+                let mut c = Vec::new();
+                for y in (1..ny).step_by(2) {
+                    for x in (1..nx).step_by(2) {
+                        c.push((x as f64, y as f64, 0.0));
+                    }
+                }
+                c
+            }
+            1 => {
+                let r = cx.min(cy) - 1.5;
+                (0..m).map(|i| { let a = tau * i as f64 / m as f64; let layer = [0.0, 3.0, -3.0][i % 3]; (cx + r * a.cos(), cy + r * a.sin(), cz + layer) }).collect()
+            }
+            2 => {
+                let r = cz.min(cx).min(cy) - 0.5;
+                let g = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+                (0..m).map(|i| { let z = 1.0 - 2.0 * (i as f64 + 0.5) / m as f64; let rr = (1.0 - z * z).sqrt(); let a = g * i as f64; (cx + r * rr * a.cos(), cy + r * rr * a.sin(), cz + r * z) }).collect()
+            }
+            3 => {
+                let r = (cx.min(cy) - 2.0).min(7.0);
+                (0..m).map(|i| { let t = i as f64 / m as f64; let a = tau * 3.0 * t; (cx + r * a.cos(), cy + r * a.sin(), 1.0 + t * (nz as f64 - 2.5)) }).collect()
+            }
+            4 => {
+                let mut c = Vec::new();
+                for z in (1..nz).step_by(2) {
+                    for y in (1..ny).step_by(2) {
+                        c.push((cx, y as f64, z as f64));
+                    }
+                }
+                c
+            }
+            _ => Vec::new(),
+        };
+        self.pick(cand, n)
+    }
+
+    /// Fly from the current positions to `shape`. Returns the answer
+    /// vector (see `swarm_fly`).
+    fn fly(&mut self, shape: u32) -> Vec<f64> {
+        let targets = self.formation(shape);
+        // Assignment: nearest pairs first (fewer crossings than index order).
+        let n = self.pos.len();
+        let mut pairs: Vec<(Cost, usize, usize)> = Vec::with_capacity(n * n);
+        for (i, &p) in self.pos.iter().enumerate() {
+            for (j, &t) in targets.iter().enumerate() {
+                pairs.push((self.v.distance_lower_bound(p, t), i, j));
+            }
+        }
+        pairs.sort_unstable();
+        let (mut used_d, mut used_t) = (vec![false; n], vec![false; n]);
+        let mut goal = vec![0u32; n];
+        for (_, i, j) in pairs {
+            if !used_d[i] && !used_t[j] {
+                used_d[i] = true;
+                used_t[j] = true;
+                goal[i] = targets[j];
+            }
+        }
+        // Priority: longest trips first. Unplanned drones are held parked at
+        // their starts (sound; prevents early drones boxing in later ones).
+        // Repair on failure:
+        //  * if the failed drone's goal touches an unplanned drone's start,
+        //    promote that blocker so it leaves first;
+        //  * otherwise promote the failed drone to the front;
+        //  * after 12 repairs, drop start parking and repair again.
+        let mut initial: Vec<usize> = (0..n).collect();
+        initial.sort_by_key(|&i| std::cmp::Reverse(self.v.distance_lower_bound(self.pos[i], goal[i])));
+        let mut order = initial.clone();
+        let (nx, ny, nz) = self.v.dims();
+        let mut cfg = MapfConfig { horizon: 3 * (nx + ny + nz), radius: RADIUS, search: Config::default().with_max_expansions(400_000), reserve_unplanned_starts: true };
+        let mut retries = 0u32;
+        let mut expansions = 0u64;
+        let result = loop {
+            let agents: Vec<Agent> = order.iter().map(|&i| Agent { start: self.pos[i], goal: goal[i] }).collect();
+            match plan_prioritized(&self.v, &agents, &cfg) {
+                Ok(plan) => {
+                    expansions += plan.stats.iter().map(|s| s.expansions).sum::<u64>();
+                    let mut paths = vec![Vec::new(); n];
+                    for (k, &i) in order.iter().enumerate() {
+                        paths[i] = plan.paths[k].clone();
+                    }
+                    break Some(paths);
+                }
+                Err(e) => {
+                    retries += 1;
+                    if retries > 24 {
+                        break None;
+                    }
+                    if retries == 13 {
+                        cfg.reserve_unplanned_starts = false;
+                        order = initial.clone();
+                        continue;
+                    }
+                    let k = e.agent;
+                    let failed = order[k];
+                    let blockers: Vec<usize> = if cfg.reserve_unplanned_starts {
+                        order[k + 1..].iter().copied().filter(|&j| self.cheb(self.pos[j], goal[failed]) <= RADIUS).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if blockers.is_empty() {
+                        order.remove(k);
+                        order.insert(0, failed);
+                    } else {
+                        order.retain(|j| !blockers.contains(j));
+                        let at = order.iter().position(|&j| j == failed).unwrap();
+                        for (o, b) in blockers.into_iter().enumerate() {
+                            order.insert(at + o, b);
+                        }
+                    }
+                }
+            }
+        };
+        match result {
+            Some(paths) => {
+                let conflicts = find_conflicts(&self.v, &paths, RADIUS).len();
+                let makespan = paths.iter().map(|p| p.len() - 1).max().unwrap_or(0);
+                let soc: usize = paths.iter().map(|p| p.len() - 1).sum();
+                self.pos = paths.iter().map(|p| *p.last().unwrap()).collect();
+                let mut out = vec![0.0, retries as f64, makespan as f64, soc as f64, expansions as f64, conflicts as f64, n as f64];
+                for p in &paths {
+                    out.push(p.len() as f64);
+                    out.extend(p.iter().map(|&c| c as f64));
+                }
+                out
+            }
+            None => vec![1.0, retries as f64, 0.0, 0.0, expansions as f64, 0.0, 0.0],
+        }
+    }
+}
+
+/// Build a voxel city and a landing pad. Request: `[nx, ny, nz, drones,
+/// seed, city (0/1)]`. Answer: `[nx, ny, nz, n_boxes, boxes(6 each)…,
+/// n, positions…]` (voxel ids; id = (z·ny + y)·nx + x).
+#[no_mangle]
+pub extern "C" fn swarm_init() -> i32 {
+    let v = INPUT.with(|b| b.borrow()[..6].to_vec());
+    let (nx, ny, nz) = (v[0] as u32, v[1] as u32, v[2] as u32);
+    if !(8..=64).contains(&nx) || !(8..=64).contains(&ny) || !(6..=32).contains(&nz) {
+        return -1;
+    }
+    let mut sw = Swarm { v: Voxel3D::new(nx, ny, nz), boxes: Vec::new(), pos: Vec::new(), seed: (v[4] as u64).wrapping_mul(2654435761) | 1 };
+    if v[5] != 0.0 {
+        // Towers in the middle of the volume, clear of the pad rows.
+        for _ in 0..7 {
+            let (w, d) = (2 + sw.rand(3) as u32, 2 + sw.rand(3) as u32);
+            let (x0, y0) = (4 + sw.rand((nx - 8 - w) as u64) as u32, 6 + sw.rand((ny - 10 - d) as u64) as u32);
+            let h = nz / 3 + sw.rand((nz / 2) as u64) as u32;
+            let b = [x0, y0, 0, x0 + w - 1, y0 + d - 1, h - 1];
+            for z in b[2]..=b[5] {
+                for y in b[1]..=b[4] {
+                    for x in b[0]..=b[3] {
+                        sw.v.set_blocked(x, y, z, true);
+                    }
+                }
+            }
+            sw.boxes.push(b);
+        }
+    }
+    let n = (v[3] as usize).clamp(1, 96);
+    sw.pos = vec![0; n];
+    sw.pos = sw.formation(0);
+    let mut out = vec![nx as f64, ny as f64, nz as f64, sw.boxes.len() as f64];
+    out.extend(sw.boxes.iter().flatten().map(|&x| x as f64));
+    out.push(sw.pos.len() as f64);
+    out.extend(sw.pos.iter().map(|&c| c as f64));
+    SWARM.with(|s| *s.borrow_mut() = Some(sw));
+    OUTPUT.with(|o| *o.borrow_mut() = out);
+    0
+}
+
+/// Fly to formation `shape` (0 land, 1 ring, 2 sphere, 3 helix, 4 wall,
+/// 5 scatter). Answer: `[status (0 ok, 1 failed), retries, makespan,
+/// sum_of_costs, expansions, conflicts, n]`, then per drone
+/// `[len, voxel ids…]` (one per tick).
+#[no_mangle]
+pub extern "C" fn swarm_fly(shape: u32) -> i32 {
+    let out = SWARM.with(|s| s.borrow_mut().as_mut().map(|sw| sw.fly(shape)));
     match out {
         Some(o) => {
             OUTPUT.with(|b| *b.borrow_mut() = o);
@@ -603,6 +863,42 @@ mod tests {
         assert_eq!(st[5], 0.0, "no conflicts");
         assert!(st[1] > 0.0, "deliveries");
         assert_eq!(st[7], 10.0, "agents");
+    }
+
+    #[test]
+    fn swarm_formations_are_separated() {
+        INPUT.with(|b| b.borrow_mut()[..6].copy_from_slice(&[24.0, 24.0, 12.0, 24.0, 3.0, 1.0]));
+        assert_eq!(swarm_init(), 0);
+        let init = OUTPUT.with(|o| o.borrow().clone());
+        let nb = init[3] as usize;
+        assert!(nb > 0, "city has towers");
+        assert_eq!(init[4 + nb * 6], 24.0, "24 drones on the pad");
+        for shape in [1, 2, 3, 4, 0] {
+            assert_eq!(swarm_fly(shape), 0);
+            let out = OUTPUT.with(|o| o.borrow().clone());
+            assert_eq!(out[0], 0.0, "shape {shape} planned (retries {})", out[1]);
+            assert_eq!(out[5], 0.0, "shape {shape}: separation verified");
+            assert!(out[2] > 0.0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn swarm_scaling_probe() {
+        for n in [32.0, 48.0, 64.0] {
+            for city in [1.0, 0.0] {
+                INPUT.with(|b| b.borrow_mut()[..6].copy_from_slice(&[24.0, 24.0, 12.0, n, 7.0, city]));
+                swarm_init();
+                let mut row = String::new();
+                for shape in [1, 2, 3, 4, 5, 0] {
+                    let t = std::time::Instant::now();
+                    swarm_fly(shape);
+                    let o = OUTPUT.with(|o| o.borrow().clone());
+                    row += &format!(" {}{}:{}ms/r{}", ["L", "R", "S", "H", "W", "X"][shape as usize], if o[0] == 0.0 { "ok" } else { "FAIL" }, t.elapsed().as_millis(), o[1]);
+                }
+                println!("n={n} city={city}:{row}");
+            }
+        }
     }
 
     #[test]

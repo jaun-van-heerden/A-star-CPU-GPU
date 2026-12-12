@@ -6,7 +6,7 @@ with domains for robot arms, AGV fleets (space-time) and drone swarms.
 * [Requirements](docs/REQUIREMENTS.md): the domain analysis, plus FR/NFR IDs and how each is verified
 * [Design](docs/DESIGN.md): architecture, the algorithm, and the ADRs
 * [Benchmark results](bench/RESULTS.md)
-* **Interactive demo** (`demo/`): the real engine compiled to WebAssembly (`lazystar-wasm`, no extra dependencies). Build with `demo/build.sh`, then serve `demo/`.
+* **Interactive demo** (`demo/`): the real engine compiled to WebAssembly (`lazystar-wasm`, no extra dependencies), with three tabs. *Robot arm*: lazy search, sub-arm heuristics, turn penalty and shortcut smoothing. *AGV fleet*: lifelong space-time planning. *Drone swarm*: 3D formation flight with separation. Build with `demo/build.sh`, then serve `demo/`.
 * [Arm study](bench/ARM_STUDY.md): ground-truth classification of 300 arm queries (connected, disconnected or unknown)
 * [Research survey](docs/RESEARCH.md): the literature behind the roadmap, with prioritised recommendations
 

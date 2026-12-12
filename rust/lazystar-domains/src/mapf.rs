@@ -33,11 +33,17 @@ pub struct MapfConfig {
     pub radius: u32,
     /// Per-agent search settings (eager evaluation suits reservation lookups).
     pub search: Config,
+    /// While an agent plans, treat every *not yet planned* agent as parked at
+    /// its start. This is sound (it only adds constraints) and stops early
+    /// agents from boxing in later ones on a crowded start area. The cost is
+    /// that a goal next to an unplanned agent's start becomes unreachable for
+    /// now.
+    pub reserve_unplanned_starts: bool,
 }
 
 impl Default for MapfConfig {
     fn default() -> Self {
-        MapfConfig { horizon: 256, radius: 0, search: Config::default() }
+        MapfConfig { horizon: 256, radius: 0, search: Config::default(), reserve_unplanned_starts: false }
     }
 }
 
@@ -78,7 +84,18 @@ pub fn plan_prioritized<G: SpatialGraph + ?Sized>(graph: &G, agents: &[Agent], c
     let mut plan = MapfPlan { paths: Vec::with_capacity(agents.len()), stats: Vec::with_capacity(agents.len()) };
     for (i, a) in agents.iter().enumerate() {
         let sol = {
-            let problem = SpaceTimeProblem::new(graph, &rt, a.start, a.goal, cfg.horizon);
+            let with_starts;
+            let table = if cfg.reserve_unplanned_starts {
+                let mut t = rt.clone();
+                for later in &agents[i + 1..] {
+                    t.reserve_path(graph, &[later.start], cfg.radius, true);
+                }
+                with_starts = t;
+                &with_starts
+            } else {
+                &rt
+            };
+            let problem = SpaceTimeProblem::new(graph, table, a.start, a.goal, cfg.horizon);
             searcher.solve(&problem, StState { cell: a.start, t: 0 }, &cfg.search)
         };
         if !sol.found() {

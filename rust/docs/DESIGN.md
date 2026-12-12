@@ -142,6 +142,15 @@ bounded. The start state is always validated, and an invalid start returns
   `Searcher`. Each finished path is reserved, with the agent parking at its goal.
   This is fast but incomplete. CBS (v2) addresses completeness.
   `find_conflicts` is an independent verifier and is used by the tests.
+* **Unplanned starts (opt-in, `reserve_unplanned_starts`):** while an agent
+  plans, agents not yet planned are treated as parked at their starts. This
+  is sound because it only adds constraints. On the drone demo it took ring,
+  sphere and helix flights from failing at 48–64 drones to planning in about
+  40 ms with no repairs. The flip side is that a goal next to an unplanned
+  agent's start becomes unreachable. The swarm therefore repairs the order:
+  first it promotes the blocking agent, then the stuck one, and after 12
+  repairs it falls back to plain prioritised planning. With that, 36 of 36
+  formation transitions plan for up to 64 drones.
 
 ## 5. Arm domain [FR-14]
 
