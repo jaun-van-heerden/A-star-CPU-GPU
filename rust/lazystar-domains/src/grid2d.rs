@@ -74,6 +74,19 @@ impl Grid2D {
         let c = self.cell(x, y) as usize;
         self.blocked[c] = blocked;
     }
+    /// Compass label of a move for [`TurnPenalty`](crate::smooth::TurnPenalty)
+    /// (`0..8`, E then counter-clockwise); `None` for waiting. Use `labels = 8`.
+    pub fn move_label(&self, from: u32, to: u32) -> Option<u8> {
+        if from == to {
+            return None;
+        }
+        let (a, b) = (self.coords(from), self.coords(to));
+        let dx = (b.0 as i64 - a.0 as i64).signum();
+        let dy = (b.1 as i64 - a.1 as i64).signum();
+        const DIRS: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+        DIRS.iter().position(|&d| d == (dx, dy)).map(|i| i as u8)
+    }
+
     #[inline]
     fn free_xy(&self, x: i64, y: i64) -> bool {
         x >= 0 && y >= 0 && x < self.width as i64 && y < self.height as i64 && !self.blocked[(y * self.width as i64 + x) as usize]

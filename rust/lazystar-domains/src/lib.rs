@@ -13,8 +13,10 @@
 #![forbid(unsafe_code)]
 
 pub mod arm;
+pub mod fleet;
 pub mod grid2d;
 pub mod mapf;
+pub mod smooth;
 pub mod spacetime;
 pub mod spatial;
 pub mod voxel3d;

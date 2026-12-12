@@ -514,3 +514,176 @@ fn sub_arm_proves_impossible_queries_instantly() {
     assert_eq!(sub.stats.expansions, 0);
     assert!(plain.stats.expansions > 10_000, "plain search had to exhaust ({})", plain.stats.expansions);
 }
+
+// ---- Cheaper sub-arm heuristic: exactness under every option ------------------
+
+use lazystar::Cost;
+use lazystar_domains::arm::SubArmOptions;
+
+/// Brute-force Dijkstra over the whole sub-arm space (dense, 72^K).
+fn sub_dijkstra<const K: usize>(sub: &ArmProblem<K>, root: [u16; K]) -> Vec<Cost> {
+    use std::cmp::Reverse;
+    let res = RES as usize;
+    let idx = |s: &[u16; K]| s.iter().rev().fold(0usize, |a, &v| a * res + v as usize);
+    let mut dist = vec![INFINITE; res.pow(K as u32)];
+    if !sub.vertex_valid(&root) {
+        return dist;
+    }
+    let mut pq = std::collections::BinaryHeap::new();
+    dist[idx(&root)] = 0;
+    pq.push(Reverse((0, root)));
+    let mut buf = Vec::new();
+    while let Some(Reverse((d, s))) = pq.pop() {
+        if d > dist[idx(&s)] {
+            continue;
+        }
+        buf.clear();
+        sub.successors(&s, &mut buf);
+        for &(n, w) in &buf {
+            if d + w < dist[idx(&n)] && sub.vertex_valid(&n) && sub.edge_valid(&s, &n) {
+                dist[idx(&n)] = d + w;
+                pq.push(Reverse((d + w, n)));
+            }
+        }
+    }
+    dist
+}
+
+fn exact_for<const K: usize>(p: &ArmProblem<4>, start: [u16; 4]) {
+    let res = RES as usize;
+    let idx = |s: &[u16; K]| s.iter().rev().fold(0usize, |a, &v| a * res + v as usize);
+    let sub = p.sub_arm::<K>();
+    let to_goal = sub_dijkstra::<K>(&sub, std::array::from_fn(|i| p.goal()[i]));
+    let from_start = sub_dijkstra::<K>(&sub, std::array::from_fn(|i| start[i]));
+    let mut rng = Rng(77 + K as u64);
+    let probes: Vec<[u16; 4]> = (0..4000).map(|_| std::array::from_fn(|_| rng.i(RES as i32) as u16)).collect();
+    for hierarchical in [false, true] {
+        for lazy_edges in [false, true] {
+            let h = SubArmHeuristic::<4, K>::with_options(p, start, SubArmOptions { hierarchical, lazy_edges });
+            let (mut exact, mut pruned) = (0, 0);
+            for s in &probes {
+                let x: [u16; K] = std::array::from_fn(|i| s[i]);
+                let (got, truth) = (h.sub_distance(s), to_goal[idx(&x)]);
+                if from_start[idx(&x)] != INFINITE {
+                    assert_eq!(got, truth, "K={K} h={hierarchical} lazy={lazy_edges} at {x:?}");
+                    exact += 1;
+                } else {
+                    // Unreachable from the start: never on a forward path, so
+                    // the early-out may answer INFINITE; any finite answer
+                    // must still be exact.
+                    assert!(got == truth || got == INFINITE);
+                    pruned += 1;
+                }
+            }
+            assert!(exact > 500, "exercise reachable states ({exact}, {pruned})");
+        }
+    }
+}
+
+#[test]
+fn sub_arm_distances_exact_under_all_options() {
+    let base = ArmProblem::new(obstacle_course([0.8, 0.7, 0.6, 0.5]), [0; 4]);
+    let mut seed = 19u64;
+    let (start, goal) = (base.sample_valid(&mut seed, 9999).unwrap(), base.sample_valid(&mut seed, 9999).unwrap());
+    let mut p = base.clone();
+    p.set_goal(goal);
+    exact_for::<2>(&p, start);
+    exact_for::<3>(&p, start);
+}
+
+// ---- Smoothness: turn penalty and shortcut smoothing --------------------------
+
+use lazystar_domains::smooth::{count_turns, TurnPenalty};
+
+#[test]
+fn segment_check_is_sound_for_multi_joint_motions() {
+    // Every accepted straight segment must survive dense uninflated sampling.
+    let p = ArmProblem::new(obstacle_course([0.7, 0.6, 0.5, 0.4, 0.3]), [0; 5]);
+    let mut rng = Rng(5);
+    let (mut accepted, mut tried) = (0, 0);
+    for _ in 0..4000 {
+        let a: [u16; 5] = std::array::from_fn(|_| rng.i(RES as i32) as u16);
+        if !p.vertex_valid(&a) {
+            continue;
+        }
+        let b: [u16; 5] = std::array::from_fn(|j| ((a[j] as i32 + rng.i(13) - 6).rem_euclid(RES as i32)) as u16);
+        if !p.vertex_valid(&b) {
+            continue;
+        }
+        tried += 1;
+        let (fa, fb) = (a.map(f64::from), b.map(f64::from));
+        if p.segment_valid(&fa, &fb) {
+            accepted += 1;
+            for k in 1..200 {
+                let t = k as f64 / 200.0;
+                let x: [f64; 5] = std::array::from_fn(|j| {
+                    let mut d = fb[j] - fa[j];
+                    d -= RES as f64 * (d / RES as f64).round();
+                    fa[j] + d * t
+                });
+                assert!(p.valid_at(&x), "accepted segment {a:?} -> {b:?} collides at t={t}");
+            }
+        }
+    }
+    assert!(accepted > 100 && accepted < tried, "({accepted} of {tried})");
+}
+
+#[test]
+fn shortcut_keeps_paths_valid_and_cuts_segments() {
+    let base = ArmProblem::new(obstacle_course([1.0, 0.8, 0.6]), [0; 3]);
+    let mut seed = 23u64;
+    let (mut before, mut after) = (0, 0);
+    for _ in 0..10 {
+        let (a, b) = (base.sample_valid(&mut seed, 9999).unwrap(), base.sample_valid(&mut seed, 9999).unwrap());
+        let mut p = base.clone();
+        p.set_goal(b);
+        let sol = Searcher::new().solve(&p, a, &Config::lazy());
+        if !sol.found() {
+            continue;
+        }
+        let smooth = p.shortcut(&sol.path);
+        assert_eq!(smooth.first(), Some(&a.map(f64::from)));
+        assert_eq!(smooth.last(), Some(&b.map(f64::from)));
+        for w in smooth.windows(2) {
+            let single = w[0].iter().zip(&w[1]).filter(|(x, y)| x != y).count() == 1;
+            assert!(single || p.segment_valid(&w[0], &w[1]), "unchecked shortcut segment");
+        }
+        before += sol.path.len() - 1;
+        after += smooth.len() - 1;
+    }
+    assert!(after * 3 < before, "shortcutting should remove most segments ({after} of {before})");
+}
+
+#[test]
+fn turn_penalty_is_optimal_for_its_cost_and_reduces_turns() {
+    let base = ArmProblem::new(obstacle_course([1.0, 0.8, 0.6]), [0; 3]);
+    let mut seed = 29u64;
+    let (mut turns_plain, mut turns_smooth, mut n) = (0, 0, 0);
+    for _ in 0..8 {
+        let (a, b) = (base.sample_valid(&mut seed, 9999).unwrap(), base.sample_valid(&mut seed, 9999).unwrap());
+        let mut p = base.clone();
+        p.set_goal(b);
+        let plain = Searcher::new().solve(&p, a, &Config::lazy());
+        if !plain.found() {
+            continue;
+        }
+        let label = |x: &[u16; 3], y: &[u16; 3]| p.move_label(x, y);
+        let penalty = 15;
+        let tp = TurnPenalty::new(&p, 6, penalty, label);
+        let smooth = Searcher::new().solve(&tp, tp.start(a), &Config::lazy());
+        assert!(smooth.found());
+        let spath: Vec<[u16; 3]> = smooth.path.iter().map(|s| s.0).collect();
+        let (tp_plain, tp_smooth) = (count_turns(&plain.path, label), count_turns(&spath, label));
+        // Optimal for (cost + penalty·turns): never worse than the plain path
+        // scored the same way, and never shorter than the plain optimum.
+        let score = |cost: u32, turns: usize| cost + penalty * turns as u32;
+        assert_eq!(smooth.cost, score(smooth.cost - penalty * tp_smooth as u32, tp_smooth));
+        assert!(smooth.cost <= score(plain.cost, tp_plain));
+        assert!(smooth.cost - penalty * tp_smooth as u32 >= plain.cost);
+        assert!(p.verify_path(&spath, 2));
+        turns_plain += tp_plain;
+        turns_smooth += tp_smooth;
+        n += 1;
+    }
+    assert!(n >= 5 && turns_smooth * 2 < turns_plain, "turns {turns_smooth} vs {turns_plain}");
+}
