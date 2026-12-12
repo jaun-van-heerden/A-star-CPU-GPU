@@ -6,6 +6,7 @@ with domains for robot arms, AGV fleets (space-time) and drone swarms.
 * [Requirements](docs/REQUIREMENTS.md): the domain analysis, plus FR/NFR IDs and how each is verified
 * [Design](docs/DESIGN.md): architecture, the algorithm, and the ADRs
 * [Benchmark results](bench/RESULTS.md)
+* [Research survey](docs/RESEARCH.md): the literature behind the roadmap, with prioritised recommendations
 
 ```
 lazystar/            core engine: Problem trait + Searcher (0 deps, no unsafe)
