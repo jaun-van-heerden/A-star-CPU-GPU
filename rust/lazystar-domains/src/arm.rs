@@ -427,8 +427,54 @@ impl<const D: usize> ArmProblem<D> {
         self.collides(&self.dirs_idx(s), &idx)
     }
 
-    /// Check the swept motion `from → to` (one joint, one step) using `n`
-    /// subdivisions. The endpoints are not re-checked.
+    /// **Sound** swept-motion check for `from → to` (one joint `j`, one step),
+    /// used by planning.
+    ///
+    /// The step is cut into `n` sub-intervals. The centre of each is checked
+    /// with every link inflated by the furthest any of its points can move
+    /// within half a sub-interval. For link `i ≥ j` that is
+    /// `step/(2n) · (L_j + … + L_i)`; links before `j` do not move. So every
+    /// intermediate configuration is covered: a pass proves the whole motion
+    /// collision-free. It may reject a valid motion that passes within that
+    /// margin (at most `r/2`), which is conservative, never unsound.
+    fn edge_certified(&self, from: &ArmState<D>, to: &ArmState<D>) -> bool {
+        let Some(j) = (0..D).find(|&j| from[j] != to[j]) else {
+            return true;
+        };
+        debug_assert!((j + 1..D).all(|k| from[k] == to[k]), "edges move one joint");
+        let n = self.samples[j];
+        let dir = if (from[j] + 1) % self.spec.resolution == to[j] { 1.0 } else { -1.0 };
+        let half = self.step / (2.0 * n as f64);
+        let mut margin = [0.0; D];
+        let mut arm = 0.0;
+        for (m, len) in margin[j..].iter_mut().zip(&self.spec.lengths[j..]) {
+            arm += len;
+            *m = half * arm;
+        }
+        let mut a = from.map(|v| v as f64);
+        let base = a[j];
+        for k in 0..n {
+            a[j] = base + dir * (k as f64 + 0.5) / n as f64;
+            if self.folded(&a) || !self.clear(&self.dirs_f(&a), &margin) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether any interior angle (fractional indices) is inside the fold zone.
+    #[inline]
+    fn folded(&self, idx: &[f64; D]) -> bool {
+        idx.iter().skip(1).any(|&a| {
+            let ang = (a * self.step).rem_euclid(TAU);
+            ang < self.spec.fold_limit || ang > TAU - self.spec.fold_limit
+        })
+    }
+
+    /// Necessary-condition swept check for verification: `n − 1` evenly
+    /// spaced intermediate configurations, each checked with no inflation.
+    /// Independent of [`edge_certified`](Self::edge_certified); a failure
+    /// here means a real collision at that point.
     fn edge_ok(&self, from: &ArmState<D>, to: &ArmState<D>, n: u32) -> bool {
         let Some(j) = (0..D).find(|&j| from[j] != to[j]) else {
             return true;
@@ -581,10 +627,10 @@ impl<const D: usize> Problem for ArmProblem<D> {
         self.in_limits(s) && !self.collides_idx(s)
     }
 
+    /// Sound swept-motion check (see `edge_certified`).
     #[inline]
     fn edge_valid(&self, from: &ArmState<D>, to: &ArmState<D>) -> bool {
-        let j = (0..D).find(|&j| from[j] != to[j]).unwrap_or(0);
-        self.edge_ok(from, to, self.samples[j])
+        self.edge_certified(from, to)
     }
 }
 

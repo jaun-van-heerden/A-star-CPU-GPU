@@ -339,3 +339,64 @@ fn clearance_agrees_with_collision_check() {
     }
     assert!(both > 3000);
 }
+
+#[test]
+fn edge_check_is_sound_against_dense_sampling() {
+    // Broad soundness sweep: the certified check must never accept an edge
+    // that 64-fold dense sampling rejects, and its conservatism must stay
+    // rare. (Random edges seldom hit the shallow-penetration case; the
+    // targeted regression is `shallow_penetration_between_samples_is_rejected`.)
+    for (seed, lengths) in [(1u64, vec![1.0, 0.8, 0.6]), (2, vec![0.7, 0.6, 0.5, 0.4, 0.3])] {
+        let mut rng = Rng(seed);
+        let (mut accepted, mut rejected_valid) = (0, 0);
+        macro_rules! run {
+            ($d:literal) => {{
+                let l: [f64; $d] = lengths.clone().try_into().unwrap();
+                let p = ArmProblem::new(obstacle_course(l), [0; $d]);
+                for _ in 0..30_000 {
+                    let s: [u16; $d] = std::array::from_fn(|_| rng.i(RES as i32) as u16);
+                    let j = rng.i($d) as usize;
+                    let mut t = s;
+                    t[j] = (s[j] + 1) % RES;
+                    if !(p.vertex_valid(&s) && p.vertex_valid(&t)) {
+                        continue;
+                    }
+                    let dense = (1..64).all(|k| {
+                        let mut x = s.map(|v| v as f64);
+                        x[j] += k as f64 / 64.0;
+                        p.valid_at(&x)
+                    });
+                    if p.edge_valid(&s, &t) {
+                        accepted += 1;
+                        assert!(dense, "certified edge {s:?} -> {t:?} collides between samples");
+                    } else if dense {
+                        rejected_valid += 1; // conservative margin: allowed
+                    }
+                }
+            }};
+        }
+        if lengths.len() == 3 { run!(3) } else { run!(5) }
+        assert!(accepted > 1000, "exercise many edges ({accepted})");
+        // Conservatism should be rare, not the norm.
+        assert!(rejected_valid * 10 < accepted, "too conservative: {rejected_valid} of {accepted}");
+    }
+}
+
+#[test]
+fn shallow_penetration_between_samples_is_rejected() {
+    // Constructed counterexample to the old sampled edge check. 1 link,
+    // 45° steps, r = 0.1, so 8 sub-samples per step at 5.625° spacing.
+    // A point obstacle sits 0.09 beyond the tip at 2.8125°, exactly midway
+    // between the first two samples: the swept link comes within 0.09 < r
+    // (a collision), yet at both neighbouring samples the gap is ~0.104 > r.
+    let mut spec = ArmSpec::new([1.0], 8);
+    spec.link_radius = 0.1;
+    let mid = (45.0f64 / 16.0).to_radians();
+    spec.circles.push(Circle { center: [1.09 * mid.cos(), 1.09 * mid.sin()], radius: 0.0 });
+    let p = ArmProblem::new(spec, [1]);
+    assert_eq!(p.edge_samples(), [8]);
+    assert!(p.vertex_valid(&[0]) && p.vertex_valid(&[1]), "endpoints are clear");
+    assert!(!p.valid_at(&[0.0625]), "the intermediate configuration collides");
+    assert!(p.valid_at(&[0.0]) && p.valid_at(&[0.125]), "both neighbouring samples look clear");
+    assert!(!p.edge_valid(&[0], &[1]), "the certified edge check must reject the motion");
+}

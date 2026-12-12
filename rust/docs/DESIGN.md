@@ -159,11 +159,22 @@ bounded. The start state is always validated, and an invalid start returns
 * **Moves:** axis-only (one joint ±1) with cost `weightⱼ`. The heuristic is
   `Σ weightⱼ · |Δⱼ|`, using wrap-aware distance for joints that wrap. It is
   admissible and consistent.
-* **Edge check (swept motion):** joint `j` rotating by one step moves any point
-  by at most `Rⱼ · step`, where `Rⱼ` is the reach from joint `j` to the tip. The
-  edge is subdivided into `⌈Rⱼ · step / r⌉` samples. Every intermediate
-  configuration is then within `r/2` of a checked sample, so an obstacle within
-  `r/2 + obstacle radius` of any intermediate link centreline is detected.
+* **Edge check (swept motion), provably sound since v1.2.** Joint `j`
+  rotating by one step is cut into `n = ⌈Rⱼ · step / r⌉` sub-intervals. The
+  centre of each is checked with link `i ≥ j` inflated by
+  `step/(2n) · (Lⱼ + … + Lᵢ)`, the furthest any point of that link can move
+  within half a sub-interval. Every intermediate configuration is therefore
+  covered, and a pass *proves* the motion collision-free. The cost is
+  conservatism: a motion passing within that margin (at most `r/2`) of an
+  obstacle is rejected.
+  * *History:* v1 checked the `n − 1` sample points with no inflation. It
+    claimed only to "detect obstacles within r/2", which means collisions
+    penetrating less than `r/2` between samples were missed. The 100-query
+    arm study caught a returned 5-link path that collided between samples.
+    The constructed regression `shallow_penetration_between_samples_is_rejected`
+    fails against the v1 check and passes against the fix.
+  * `verify_path` keeps the old uninflated dense sampling as an independent
+    *necessary* condition. If it ever fails, there is a real collision.
 * **Recommended policy:** Lazy. It saves 5× the checks at 7 links.
 * **Correction from profiling (v1.1):** the v1 assumption that arm checks
   dominate search time is false for native code. Lazy search spends
