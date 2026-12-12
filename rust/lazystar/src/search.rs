@@ -7,7 +7,36 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// Monotonic clock. `wasm32-unknown-unknown` has none (`std::time::Instant`
+/// panics there), so on that target time reads as zero: `Stats::elapsed` is
+/// 0 and `time_limit` never trips. The host measures time instead [NFR-6].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct Instant;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Instant {
+    fn now() -> Self {
+        Instant
+    }
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl std::ops::Add<Duration> for Instant {
+    type Output = Option<Instant>;
+    /// No clock, so no deadline can ever be reached.
+    fn add(self, _: Duration) -> Option<Instant> {
+        None
+    }
+}
 
 const NONE: u32 = u32::MAX;
 const UNKNOWN: u8 = 0;
@@ -73,7 +102,8 @@ pub struct Config {
     pub weight: Weight,
     /// Stop with [`Status::ExpansionLimit`] after this many expansions.
     pub max_expansions: Option<u64>,
-    /// Stop with [`Status::TimeLimit`] after this long. The clock is read
+    /// Stop with [`Status::TimeLimit`] after this long (ignored on
+    /// `wasm32-unknown-unknown`, which has no clock). The clock is read
     /// every 256 expansions, so a query that finishes within its first 256
     /// expansions may succeed even with a zero limit (bounded overshoot).
     pub time_limit: Option<Duration>,
@@ -298,7 +328,10 @@ impl<S: Copy + Eq + Hash + Debug> Searcher<S> {
         let lazy = cfg.evaluation == Evaluation::Lazy;
         let (wn, wd) = (cfg.weight.num as u64, cfg.weight.den as u64);
         let max_exp = cfg.max_expansions.unwrap_or(u64::MAX);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let deadline = cfg.time_limit.map(|d| t0 + d);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let deadline: Option<Instant> = cfg.time_limit.and_then(|d| t0 + d);
 
         let start_id = self.intern(problem, start);
         // An invalid start is an input error, not "no path": always check it.

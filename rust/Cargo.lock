@@ -20,3 +20,11 @@ dependencies = [
  "lazystar",
  "lazystar-certify",
 ]
+
+[[package]]
+name = "lazystar-wasm"
+version = "0.1.0"
+dependencies = [
+ "lazystar",
+ "lazystar-domains",
+]

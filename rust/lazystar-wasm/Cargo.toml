@@ -1,0 +1,13 @@
+[package]
+name = "lazystar-wasm"
+description = "WebAssembly bindings for the lazystar arm planner (interactive demo)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lazystar = { path = "../lazystar" }
+lazystar-domains = { path = "../lazystar-domains" }
