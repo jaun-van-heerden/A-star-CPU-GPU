@@ -340,6 +340,42 @@ impl<const D: usize> ArmProblem<D> {
         in_limits && !self.collides(&self.dirs_f(idx), idx)
     }
 
+    /// Signed clearance of an integer configuration: the smallest gap
+    /// (capsule surface to obstacle surface, or between non-adjacent
+    /// capsules), negative if colliding. Fold limits are not included.
+    /// `f64::INFINITY` when nothing can be hit.
+    pub fn clearance(&self, s: &ArmState<D>) -> f64 {
+        let sp = &self.spec;
+        let dirs = self.dirs_idx(s);
+        let (mut a, mut b) = ([[0.0; 2]; D], [[0.0; 2]; D]);
+        let mut p = sp.base;
+        for i in 0..D {
+            a[i] = p;
+            p = [p[0] + sp.lengths[i] * dirs[i][0], p[1] + sp.lengths[i] * dirs[i][1]];
+            b[i] = p;
+        }
+        let r = sp.link_radius;
+        let mut c = f64::INFINITY;
+        for i in 0..D {
+            for o in &sp.circles {
+                c = c.min(pt_seg_d2(o.center, a[i], b[i]).sqrt() - r - o.radius);
+            }
+            for w in &sp.walls {
+                c = c.min(seg_seg_d2(a[i], b[i], w.a, w.b).sqrt() - r - w.half_width);
+            }
+            for j in i + 2..D {
+                c = c.min(seg_seg_d2(a[i], b[i], a[j], b[j]).sqrt() - 2.0 * r);
+            }
+        }
+        c
+    }
+
+    /// Largest distance any point of the arm moves in one joint step
+    /// (`step × reach of joint 0`).
+    pub fn max_step_displacement(&self) -> f64 {
+        self.step * self.reach[0]
+    }
+
     /// Interval-FK box certificate. See `docs/DESIGN.md` §6.
     fn classify_box(&self, lo: &[i32; D], hi: &[i32; D]) -> Region {
         let sp = &self.spec;

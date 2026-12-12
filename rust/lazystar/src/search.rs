@@ -127,6 +127,9 @@ pub struct Stats {
     pub pushes: u64,
     /// Entries popped and discarded (closed or superseded).
     pub stale_pops: u64,
+    /// Every open-list pop: expansions + stale pops + lazy candidates whose
+    /// edge check failed.
+    pub pops: u64,
     /// Calls to `Problem::vertex_valid`.
     pub vertex_checks: u64,
     /// Calls to `Problem::edge_valid`.
@@ -310,6 +313,7 @@ impl<S: Copy + Eq + Hash + Debug> Searcher<S> {
         self.push(Entry { f: h0 as u64 * wn, g: 0, node: start_id, parent: NONE }, stats);
 
         while let Some(e) = self.open.pop() {
+            stats.pops += 1;
             let id = e.node as usize;
             {
                 let n = &self.nodes[id];
@@ -673,6 +677,22 @@ mod tests {
             let sol = solve(&G, 0, &cfg);
             assert_eq!(sol.path, vec![0, 2, 3]);
             assert_eq!(sol.cost, 6);
+        }
+    }
+
+    #[test]
+    fn pop_accounting() {
+        // FR-9: pops = expansions + stale + failed lazy edges; eager has no
+        // failed-edge pops, so the identity is exact there.
+        let mut rng = Rng(23);
+        for _ in 0..30 {
+            let mut g = TestGrid::random(&mut rng, 30, 30, 25, 15);
+            g.blocked[0] = false;
+            let e = solve(&g, (0, 0), &eager()).stats;
+            assert_eq!(e.pops, e.expansions + e.stale_pops);
+            let l = solve(&g, (0, 0), &Config::lazy()).stats;
+            assert!(l.pops >= l.expansions + l.stale_pops);
+            assert!(l.pops <= l.pushes);
         }
     }
 

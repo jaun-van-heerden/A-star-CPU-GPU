@@ -317,3 +317,25 @@ fn certified_search_identical() {
     identical_search([1.0, 0.8, 0.6], 3, 8);
     identical_search([0.7, 0.6, 0.5, 0.4, 0.3], 4, 4);
 }
+
+#[test]
+fn clearance_agrees_with_collision_check() {
+    // Positive clearance (and no fold) <=> valid; negative => invalid.
+    let p = ArmProblem::new(obstacle_course([1.0, 0.8, 0.6]), [0; 3]);
+    let mut seed = 31u64;
+    let mut both = 0;
+    for _ in 0..5000 {
+        let s = [0, 1, 2].map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % RES as u64) as u16
+        });
+        let folded = s[1..].iter().any(|&v| (v as f64 * 5.0) < 15.0 || (v as f64 * 5.0) > 345.0);
+        let c = p.clearance(&s);
+        if folded || c.abs() < 1e-9 {
+            continue;
+        }
+        assert_eq!(p.vertex_valid(&s), c > 0.0, "{s:?} clearance {c}");
+        both += 1;
+    }
+    assert!(both > 3000);
+}
