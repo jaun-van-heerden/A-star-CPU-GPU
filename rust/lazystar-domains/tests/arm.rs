@@ -1,0 +1,150 @@
+//! Robot-arm domain [FR-14], including regression tests for the defects
+//! found in the Python implementation (REQUIREMENTS.md §7).
+
+use lazystar::{Config, Problem, Searcher, Weight};
+use lazystar_domains::arm::{ArmProblem, ArmSpec, Circle, Wall};
+
+const RES: u16 = 72; // 5° steps
+const STRAIGHT: u16 = RES / 2;
+
+fn spec3() -> ArmSpec<3> {
+    ArmSpec::new([1.0, 0.8, 0.6], RES)
+}
+
+#[test]
+fn straight_arm_is_valid_and_points_along_base_angle() {
+    let p = ArmProblem::new(spec3(), [0, STRAIGHT, STRAIGHT]);
+    assert!(p.vertex_valid(&[0, STRAIGHT, STRAIGHT]));
+    let tip = *p.joint_points(&[0, STRAIGHT, STRAIGHT]).last().unwrap();
+    assert!((tip[0] - 2.4).abs() < 1e-9 && tip[1].abs() < 1e-9);
+}
+
+#[test]
+fn folded_link_is_rejected() {
+    // Python defect: (0, 0, x) folds link 1 back onto link 0 and was accepted.
+    let p = ArmProblem::new(spec3(), [0, STRAIGHT, STRAIGHT]);
+    assert!(!p.vertex_valid(&[0, 0, STRAIGHT]));
+    assert!(!p.vertex_valid(&[0, 1, STRAIGHT])); // 5° < 15° fold limit
+    assert!(!p.vertex_valid(&[0, RES - 1, STRAIGHT])); // 355°, folded the other way
+    assert!(p.vertex_valid(&[0, 4, STRAIGHT])); // 20° is allowed (no overlap: lengths differ)
+}
+
+#[test]
+fn non_adjacent_self_collision_detected() {
+    // A tight "Z" that brings link 2 back across link 0.
+    let mut spec = ArmSpec::new([1.0, 1.0, 1.0], RES);
+    spec.fold_limit = 1f64.to_radians();
+    let p = ArmProblem::new(spec, [0; 3]);
+    assert!(!p.vertex_valid(&[0, 6, 6])); // 30° interior angles: link 2 crosses link 0
+    assert!(p.vertex_valid(&[0, 18, 54])); // 90° then 270°: zig-zag, no contact
+}
+
+#[test]
+fn point_obstacle_detected() {
+    // Python defect: degenerate segment obstacles were invisible to CCW.
+    let mut spec = spec3();
+    spec.walls.push(Wall { a: [0.5, 0.0], b: [0.5, 0.0], half_width: 0.0 });
+    spec.circles.push(Circle { center: [0.0, 1.5], radius: 0.0 });
+    let p = ArmProblem::new(spec, [0; 3]);
+    assert!(!p.vertex_valid(&[0, STRAIGHT, STRAIGHT])); // link 0 passes through (0.5, 0)
+    assert!(!p.vertex_valid(&[RES / 4, STRAIGHT, STRAIGHT])); // pointing up, through (0, 1.5)
+    assert!(p.vertex_valid(&[RES / 8, STRAIGHT, STRAIGHT]));
+}
+
+#[test]
+fn first_link_is_checked_against_obstacles() {
+    // Python defect: obstacles were skipped for link 0.
+    let mut spec = spec3();
+    spec.circles.push(Circle { center: [0.3, 0.0], radius: 0.05 });
+    let p = ArmProblem::new(spec, [0; 3]);
+    assert!(!p.vertex_valid(&[0, STRAIGHT, STRAIGHT]));
+}
+
+#[test]
+fn swept_edge_through_thin_obstacle_detected() {
+    // Python defect: only end states were checked. A 1-link arm with coarse
+    // 45° steps; a thin post sits at 22.5°, between two valid states.
+    let mut spec = ArmSpec::new([1.0], 8);
+    spec.link_radius = 0.02;
+    let a = 22.5f64.to_radians();
+    spec.circles.push(Circle { center: [0.8 * a.cos(), 0.8 * a.sin()], radius: 0.01 });
+    let p = ArmProblem::new(spec, [1]);
+    assert!(p.vertex_valid(&[0]) && p.vertex_valid(&[1]), "both endpoints are clear");
+    assert!(!p.edge_valid(&[0], &[1]), "the swept motion hits the post");
+    // So the planner must go the long way round.
+    let sol = Searcher::new().solve(&p, [0], &Config::lazy());
+    assert!(sol.found());
+    assert_eq!(sol.path, vec![[0], [7], [6], [5], [4], [3], [2], [1]]);
+}
+
+#[test]
+fn wrap_and_limits() {
+    let mut spec = spec3();
+    spec.wrap = [true, false, false];
+    spec.limits[1] = (10, 62);
+    let p = ArmProblem::new(spec, [0; 3]);
+    let mut out = Vec::new();
+    p.successors(&[0, 10, STRAIGHT], &mut out);
+    let states: Vec<_> = out.iter().map(|(s, _)| *s).collect();
+    assert!(states.contains(&[RES - 1, 10, STRAIGHT])); // joint 0 wraps
+    assert!(!states.iter().any(|s| s[1] == 9)); // joint 1 respects its limit
+    assert!(!p.vertex_valid(&[0, 5, STRAIGHT]));
+    // Wrap-aware heuristic: 0 → 71 is one step.
+    let p2 = ArmProblem::new(spec3(), [RES - 1, STRAIGHT, STRAIGHT]);
+    assert_eq!(p2.heuristic(&[0, STRAIGHT, STRAIGHT]), 10);
+}
+
+fn obstacle_course<const D: usize>(lengths: [f64; D]) -> ArmSpec<D> {
+    let mut spec = ArmSpec::new(lengths, RES);
+    spec.circles.push(Circle { center: [1.2, 1.0], radius: 0.3 });
+    spec.circles.push(Circle { center: [-1.0, -1.1], radius: 0.25 });
+    spec.walls.push(Wall { a: [-0.2, 1.6], b: [-1.6, 0.6], half_width: 0.05 });
+    spec.walls.push(Wall { a: [0.6, -1.0], b: [1.8, -0.6], half_width: 0.05 });
+    spec
+}
+
+#[test]
+fn lazy_and_eager_agree_and_paths_verify() {
+    let mut seed = 99u64;
+    let mut checked = 0;
+    for _ in 0..12 {
+        let base = ArmProblem::new(obstacle_course([1.0, 0.8, 0.6]), [0; 3]);
+        let (Some(start), Some(goal)) = (base.sample_valid(&mut seed, 1000), base.sample_valid(&mut seed, 1000)) else {
+            continue;
+        };
+        let p = ArmProblem::new(obstacle_course([1.0, 0.8, 0.6]), goal);
+        let mut s = Searcher::new();
+        let e = s.solve(&p, start, &Config::default());
+        let l = s.solve(&p, start, &Config::lazy());
+        assert_eq!(e.status, l.status);
+        if e.found() {
+            assert_eq!(e.cost, l.cost, "both optimal");
+            assert!(p.verify_path(&l.path, 4), "path must survive 4× finer sweep check");
+            assert!(l.stats.vertex_checks + l.stats.edge_checks < e.stats.vertex_checks + e.stats.edge_checks);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 5, "exercise enough solvable instances ({checked})");
+}
+
+#[test]
+fn weighted_arm_within_bound_five_links() {
+    let mut seed = 7u64;
+    let base = ArmProblem::new(obstacle_course([0.7, 0.6, 0.5, 0.4, 0.3]), [0; 5]);
+    let start = base.sample_valid(&mut seed, 5000).unwrap();
+    let goal = base.sample_valid(&mut seed, 5000).unwrap();
+    let p = ArmProblem::new(obstacle_course([0.7, 0.6, 0.5, 0.4, 0.3]), goal);
+    let mut s = Searcher::new();
+    let opt = s.solve(&p, start, &Config::lazy());
+    let w = s.solve(&p, start, &Config::lazy().with_weight(Weight::new(3, 2)));
+    assert!(opt.found() && w.found());
+    assert!(w.cost * 2 <= opt.cost * 3);
+    assert!(w.stats.expansions <= opt.stats.expansions);
+    assert!(p.verify_path(&w.path, 2));
+}
+
+#[test]
+fn reach_weights_penalise_base() {
+    let spec = ArmSpec::new([1.0, 0.8, 0.6], RES).with_reach_weights();
+    assert_eq!(spec.weights, [24, 14, 6]);
+}

@@ -1,0 +1,168 @@
+# lazystar — Design
+
+Traces to [REQUIREMENTS.md](REQUIREMENTS.md). Requirement IDs appear in brackets.
+
+## 1. Architecture
+
+```
+┌──────────────────────────── lazystar-domains ─────────────────────────────┐
+│  arm::ArmProblem<D>        spacetime::SpaceTimeProblem<G>   mapf::*        │
+│        │                         │                            │            │
+│        │              spatial::SpatialGraph ◄── grid2d::Grid2D             │
+│        │                         ▲            └── voxel3d::Voxel3D         │
+└────────┼─────────────────────────┼─────────────────────────────────────────┘
+         │ implements              │ implements
+┌────────▼─────────────────────────▼──────── lazystar (core, 0 deps) ────────┐
+│  trait Problem      Searcher<S> ── NodeMap (hashed | dense)                │
+│                                 ── BinaryHeap<Entry>  ── Vec<Node<S>>      │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+* **Core (`lazystar`)** knows nothing about geometry, time or agents. It has no
+  dependencies and no `unsafe` code [NFR-3].
+* **Domains** implement `Problem`. The two space-time domains (AGV and drone)
+  differ only in their `SpatialGraph` implementation. Adding a new space-time
+  domain, such as a road network or a hex grid, means implementing that one
+  trait.
+
+## 2. The `Problem` contract [FR-1 … FR-5, FR-11]
+
+```rust
+pub trait Problem {
+    type State: Copy + Eq + Hash + Debug;
+    fn successors(&self, s: &State, out: &mut Vec<(State, Cost)>); // cheap, no validity
+    fn heuristic(&self, s: &State) -> Cost;                          // INFINITE = prune
+    fn is_goal(&self, s: &State) -> bool;
+    fn vertex_valid(&self, s: &State) -> bool { true }               // may be expensive
+    fn edge_valid(&self, from: &State, to: &State) -> bool { true }  // may be expensive
+    fn dense_capacity(&self) -> Option<usize> { None }               // opt-in dense index
+    fn dense_index(&self, s: &State) -> usize { unreachable!() }
+}
+```
+
+`successors` writes into a buffer owned by the caller, so no iterator objects or
+boxed closures are created per expansion [NFR-2].
+
+## 3. Search algorithm
+
+### Data structures [NFR-4]
+
+| Structure | Contents |
+|---|---|
+| `nodes: Vec<Node<S>>` | `state, g, h, parent: u32, closed: bool, vertex: u8` (unknown / valid / invalid). Nodes are referenced by `u32` index, not by pointer. |
+| `map: NodeMap<S>` | Maps a state to its node index. **Hashed**: an `FxHashMap` (FxHash is roughly 5× faster than SipHash for small keys; states come from the planner, so DoS resistance is irrelevant). **Dense**: `Vec<(generation, id)>`. A reset just increments the generation, so it is O(1) [FR-11]. |
+| `open: BinaryHeap<Entry>` | `Entry { f: u64, g, node, parent }` |
+
+The heuristic is computed once per node, when the node is first interned. The
+vertex-validity result is stored in the node, so every vertex is checked at most
+once without a separate cache [FR-6].
+
+### Ordering and tie-breaking [FR-8]
+
+Entries are ordered by lowest `f`, then highest `g`, then lowest node id, then
+lowest parent id. Preferring the higher `g` breaks the large plateaus of
+equal-`f` nodes that uniform-cost domains produce. The order is total, so
+results are reproducible.
+
+### Weighted A* [FR-4]
+
+The weight is a rational `num/den`, and keys are computed as
+`f = g·den + h·num` in `u64`. This is exact integer arithmetic, with no
+floating-point ties or rounding. Closed nodes are never reopened. With a
+consistent heuristic, this still guarantees a cost of at most `w × optimal`.
+
+### Eager vs lazy evaluation [FR-6]
+
+```
+pop entry e (node n, candidate parent p, candidate cost g)
+  skip if n is closed
+  EAGER: skip if e.g != n.g (stale entry)
+  LAZY:  check vertex(n) (cached); check edge(p → n); skip entry if either fails
+  close n with (g, p); return if goal
+  for each successor s with cost c:
+      intern s; skip if closed, h(s) = INFINITE, or s is known invalid
+      EAGER: skip unless g + c < s.g; check vertex(s), then edge(n → s);
+             set s.g and s.parent; push
+      LAZY:  push one candidate entry (g + c, parent n). Nothing is checked yet.
+```
+
+* **Eager** suits cheap checks such as grids and reservation tables. The open list
+  stays small because one live entry per node is enough.
+* **Lazy** suits expensive checks such as arm geometry. Only nodes that are
+  actually popped get checked. A node can hold several candidate entries, and if
+  the cheapest candidate's edge turns out invalid, the next cheapest is used.
+  This keeps the search optimal: the first *valid* candidate popped has minimal
+  `f` among valid candidates, by the usual A* argument. This is the core idea of
+  Lazy Weighted A* (Cohen, Phillips & Likhachev 2014).
+* Each edge `(u → v)` is evaluated only when `u` is expanded (eager), or when the
+  unique `(v, parent = u)` entry is popped (lazy). Either way, it is evaluated at
+  most once.
+
+### Termination [FR-7]
+
+The expansion limit is checked on every expansion. The time limit is checked
+every 256 expansions, so the clock is read rarely and the overshoot stays
+bounded. The start state is always validated, and an invalid start returns
+`InvalidStart`. That is an input error, not "no path".
+
+## 4. Space-time domains [FR-12, FR-13, FR-15]
+
+* `State = { cell: u32, t: u32 }`. Successors are a wait plus each spatial
+  neighbour at `t + 1`. Nothing is generated past the horizon.
+* **Heuristic:** an exact static distance field, computed once per goal by
+  backward Dijkstra. States from which the goal cannot be reached before the
+  horizon get `INFINITE`, which prunes them [FR-4b].
+* **ReservationTable:**
+  * vertex reservations: `(cell, t)`
+  * edge reservations: `(from, to, t)`, used to reject swaps
+  * parking: `cell → t₀`, meaning occupied forever from `t₀`
+* **Footprint:** a reservation is inflated by the agent's separation radius `r`,
+  in Chebyshev cells. So agents keep at least `r + 1` cells apart. Drones use
+  `r ≥ 1`; AGVs typically use `r = 0`.
+* **Goal predicate:** `cell == goal && t > latest reservation of the goal
+  cell`. Parking at the goal can therefore never block an agent that was
+  planned earlier [FR-3]. Reservations are already inflated by the radius,
+  so the planning agent is always tested as a single cell. Inflating on both
+  sides would demand `2r + 1` spacing (an early bug the drone test caught).
+* **Dense indexing:** `t · cells + cell`, used when the capacity is ≤ 2²⁵ slots.
+* **Prioritised planning:** agents are planned in priority order with one reused
+  `Searcher`. Each finished path is reserved, with the agent parking at its goal.
+  This is fast but incomplete. CBS (v2) addresses completeness.
+  `find_conflicts` is an independent verifier and is used by the tests.
+
+## 5. Arm domain [FR-14]
+
+* `State = [u16; D]`. `D` is a const generic, so the state is a fixed-size `Copy`
+  value with no heap allocation [FR-1].
+* **Angle convention**, the same as `robot_arm/arm.py`:
+  `θᵢ = step · Σₖ≤ᵢ idxₖ − i·π`. So `idxᵢ` (for `i ≥ 1`) is the interior angle
+  between link `i` and link `i−1`, and `idx = res/2` means the arm is straight.
+* **Vertex check:** joint limits; then the fold limit for adjacent links; then
+  capsule distance between every pair of non-adjacent links (`< 2r`); then
+  link-to-circle and link-to-wall distances. Every link is checked, including
+  the first. All tests are **distance-based**, so collinear overlap and
+  zero-size obstacles are detected. Integer configurations use a precomputed
+  sin/cos table.
+* **Moves:** axis-only (one joint ±1) with cost `weightⱼ`. The heuristic is
+  `Σ weightⱼ · |Δⱼ|`, using wrap-aware distance for joints that wrap. It is
+  admissible and consistent.
+* **Edge check (swept motion):** joint `j` rotating by one step moves any point
+  by at most `Rⱼ · step`, where `Rⱼ` is the reach from joint `j` to the tip. The
+  edge is subdivided into `⌈Rⱼ · step / r⌉` samples. Every intermediate
+  configuration is then within `r/2` of a checked sample, so an obstacle within
+  `r/2 + obstacle radius` of any intermediate link centreline is detected.
+* **Recommended policy:** Lazy, because the checks are about 100× more expensive
+  than an expansion.
+
+## 6. Architecture decision records
+
+| ADR | Decision | Alternatives rejected | Rationale |
+|---|---|---|---|
+| 001 | Core has zero dependencies, including its own FxHash | `rustc-hash`, `ahash`, `hashbrown` | Reproducible offline builds; small audit surface for embedded use. |
+| 002 | `Cost = u32` fixed-point; `f` is a `u64` | Generic numeric cost; `f64` with `total_cmp` | Exact and deterministic comparisons, cheaper heap keys, no NaN. Domains scale real costs (for example ×10 for grids). |
+| 003 | Validity is split into vertex and edge checks, and the policy is chosen per query | Validity inside `successors` | This is what makes laziness possible. Space-time swap conflicts and swept arm motion are both edge properties. |
+| 004 | Goal is a predicate | A single goal state | Space-time goals are "a cell, at any safe time". |
+| 005 | Nodes are referenced by `u32` index into an arena | `Rc` / `Box` pointers | Cache-friendly, half the size of a pointer, trivially resettable. Limits a query to 4.29 B nodes. |
+| 006 | A domain opts into dense indexing | Always hashed | Grids and space-time avoid hashing entirely, and the reset is O(1). |
+| 007 | The arm uses axis-only moves | `3^D − 1` diagonal moves (the Python version) | Linear rather than exponential fan-out, and the heuristic stays admissible. Multi-joint motion can be recovered by post-smoothing (v2). |
+| 008 | No batched or GPU validity in v1 | Batch interface on `Problem` | YAGNI: native checks cost about 100 ns, so profile before adding complexity. |
