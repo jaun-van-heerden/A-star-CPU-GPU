@@ -101,3 +101,28 @@ fn voxel_neighbourhood_is_symmetric() {
         });
     }
 }
+
+#[test]
+fn resumable_distance_is_exact_and_lazy() {
+    use lazystar_domains::spatial::ResumableDistance;
+    let mut rng = Rng(77);
+    let mut g = Grid2D::new(60, 60, Connectivity::Eight);
+    for y in 0..60 {
+        for x in 0..60 {
+            g.set_blocked(x, y, rng.below(100) < 25);
+        }
+    }
+    let (goal, start) = (g.cell(59, 59), g.cell(0, 0));
+    g.set_blocked(59, 59, false);
+    g.set_blocked(0, 0, false);
+    let full = distance_field(&g, goal);
+    let mut rra = ResumableDistance::new(&g, goal, start);
+    // Querying only the start touches a fraction of the map...
+    assert_eq!(rra.distance(&g, start), full[start as usize]);
+    let after_start = rra.expansions();
+    assert!(after_start < g.num_cells() as u64);
+    // ...and arbitrary later queries (resumed) are still exact.
+    for c in (0..g.num_cells() as u32).step_by(7) {
+        assert_eq!(rra.distance(&g, c), full[c as usize], "cell {c}");
+    }
+}

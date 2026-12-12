@@ -109,9 +109,20 @@ bounded. The start state is always validated, and an invalid start returns
 
 * `State = { cell: u32, t: u32 }`. Successors are a wait plus each spatial
   neighbour at `t + 1`. Nothing is generated past the horizon.
-* **Heuristic:** an exact static distance field, computed once per goal by
-  backward Dijkstra. States from which the goal cannot be reached before the
-  horizon get `INFINITE`, which prunes them [FR-4b].
+* **Heuristic:** `h = max(d(cell), (T_goal − t) · min_tick_cost)`.
+  * `d(cell)` is the exact static cost-to-go, computed **lazily** by Reverse
+    Resumable A* (backward A* from the goal towards the agent's start, resumed
+    on demand). It replaced a full backward Dijkstra per agent, which
+    profiling showed was 95% of drone planning time; the change made drones
+    2.2–2.7× faster with identical expansion counts.
+  * The time term covers waiting. If parking at the goal only becomes safe at
+    `T_goal`, at least that many ticks must still be paid for. Without it, A*
+    flooded the whole cell × time volume before accepting a wait. Adding it
+    cut AGV expansions 200× (874 k → 4.3 k for 40 agents).
+  * Both terms are consistent, so their max is consistent. The test
+    `spacetime_heuristic_is_admissible` checks this against blind Dijkstra.
+  * States that cannot reach the goal before the horizon get `INFINITE`,
+    which prunes them [FR-4b].
 * **ReservationTable:**
   * vertex reservations: `(cell, t)`
   * edge reservations: `(from, to, t)`, used to reject swaps
@@ -124,7 +135,9 @@ bounded. The start state is always validated, and an invalid start returns
   planned earlier [FR-3]. Reservations are already inflated by the radius,
   so the planning agent is always tested as a single cell. Inflating on both
   sides would demand `2r + 1` spacing (an early bug the drone test caught).
-* **Dense indexing:** `t · cells + cell`, used when the capacity is ≤ 2²⁵ slots.
+* **Dense indexing:** `t · cells + cell`, used when the capacity is ≤ 2²²
+  slots (32 MiB). Larger problems are hashed, so memory stays predictable
+  [G3]. The limit is configurable with `with_dense_limit`.
 * **Prioritised planning:** agents are planned in priority order with one reused
   `Searcher`. Each finished path is reserved, with the agent parking at its goal.
   This is fast but incomplete. CBS (v2) addresses completeness.

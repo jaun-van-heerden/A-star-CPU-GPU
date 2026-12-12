@@ -118,6 +118,10 @@ impl SpatialGraph for Grid2D {
         STRAIGHT
     }
 
+    fn min_tick_cost(&self) -> Cost {
+        STRAIGHT
+    }
+
     fn max_step_cost(&self) -> Cost {
         match self.conn {
             Connectivity::Four => STRAIGHT,

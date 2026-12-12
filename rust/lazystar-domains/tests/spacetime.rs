@@ -8,7 +8,7 @@ use lazystar_domains::spatial::{distance_field, SpatialGraph};
 use lazystar_domains::voxel3d::Voxel3D;
 
 fn plan_one(g: &Grid2D, rt: &ReservationTable, start: u32, goal: u32) -> (Status, Vec<u32>) {
-    let p = SpaceTimeProblem::new(g, rt, goal, 100);
+    let p = SpaceTimeProblem::new(g, rt, start, goal, 100);
     let sol = Searcher::new().solve(&p, StState { cell: start, t: 0 }, &Config::default());
     (sol.status, sol.path.iter().map(|s| s.cell).collect())
 }
@@ -70,7 +70,7 @@ fn goal_waits_for_safe_parking() {
     let a: Vec<u32> = (0..8).map(|x| g.cell(x, 0)).collect();
     rt.reserve_path(&g, &a, 0, true);
     let goal = g.cell(4, 0);
-    let p = SpaceTimeProblem::new(&g, &rt, goal, 50);
+    let p = SpaceTimeProblem::new(&g, &rt, g.cell(4, 1), goal, 50);
     assert_eq!(p.earliest_goal_time(), 5);
     let sol = Searcher::new().solve(&p, StState { cell: g.cell(4, 1), t: 0 }, &Config::default());
     assert!(sol.found());
@@ -93,7 +93,7 @@ fn horizon_pruning_terminates() {
     // Goal 30 steps away but horizon 10: heuristic prunes to NoPath quickly.
     let g = Grid2D::new(31, 1, Connectivity::Four);
     let rt = ReservationTable::new();
-    let p = SpaceTimeProblem::new(&g, &rt, g.cell(30, 0), 10);
+    let p = SpaceTimeProblem::new(&g, &rt, 0, g.cell(30, 0), 10);
     let sol = Searcher::new().solve(&p, StState { cell: 0, t: 0 }, &Config::default());
     assert_eq!(sol.status, Status::NoPath);
     assert!(sol.stats.expansions <= 1);
@@ -153,4 +153,51 @@ fn conflict_checker_detects_vertex_conflict() {
     let paths = vec![vec![0, 1, 2], vec![2, 1, 0]];
     let c = find_conflicts(&g, &paths, 0);
     assert!(c.contains(&Conflict::Vertex { a: 0, b: 1, t: 1 }));
+}
+
+/// The same space-time problem with the heuristic zeroed (Dijkstra), used as
+/// ground truth for optimality.
+struct Blind<'a, P>(&'a P);
+impl<P: lazystar::Problem> lazystar::Problem for Blind<'_, P> {
+    type State = P::State;
+    fn successors(&self, s: &P::State, out: &mut Vec<(P::State, lazystar::Cost)>) {
+        self.0.successors(s, out)
+    }
+    fn heuristic(&self, _: &P::State) -> lazystar::Cost {
+        0
+    }
+    fn is_goal(&self, s: &P::State) -> bool {
+        self.0.is_goal(s)
+    }
+    fn vertex_valid(&self, s: &P::State) -> bool {
+        self.0.vertex_valid(s)
+    }
+    fn edge_valid(&self, a: &P::State, b: &P::State) -> bool {
+        self.0.edge_valid(a, b)
+    }
+}
+
+#[test]
+fn spacetime_heuristic_is_admissible() {
+    // Plan a fleet agent by agent; at every step the A* cost under the
+    // current reservations must equal blind Dijkstra's cost.
+    let g = warehouse(30, 18);
+    let agents: Vec<Agent> = (0..14u32)
+        .map(|i| Agent { start: g.cell(i % 2, i + 2), goal: g.cell(29 - (i % 2), 15 - i) })
+        .collect();
+    let mut rt = ReservationTable::new();
+    let mut s = Searcher::new();
+    for a in &agents {
+        let (path, cost) = {
+            let p = SpaceTimeProblem::new(&g, &rt, a.start, a.goal, 120);
+            let start = StState { cell: a.start, t: 0 };
+            let fast = s.solve(&p, start, &Config::default());
+            let truth = s.solve(&Blind(&p), start, &Config::default());
+            assert_eq!(fast.status, truth.status);
+            assert_eq!(fast.cost, truth.cost, "heuristic must be admissible");
+            (fast.path.iter().map(|x| x.cell).collect::<Vec<_>>(), fast.cost)
+        };
+        assert!(cost > 0);
+        rt.reserve_path(&g, &path, 0, true);
+    }
 }

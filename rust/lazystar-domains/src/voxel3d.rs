@@ -111,6 +111,10 @@ impl SpatialGraph for Voxel3D {
         AXIS
     }
 
+    fn min_tick_cost(&self) -> Cost {
+        AXIS
+    }
+
     fn max_step_cost(&self) -> Cost {
         CORNER
     }

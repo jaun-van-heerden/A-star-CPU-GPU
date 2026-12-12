@@ -78,7 +78,7 @@ pub fn plan_prioritized<G: SpatialGraph + ?Sized>(graph: &G, agents: &[Agent], c
     let mut plan = MapfPlan { paths: Vec::with_capacity(agents.len()), stats: Vec::with_capacity(agents.len()) };
     for (i, a) in agents.iter().enumerate() {
         let sol = {
-            let problem = SpaceTimeProblem::new(graph, &rt, a.goal, cfg.horizon);
+            let problem = SpaceTimeProblem::new(graph, &rt, a.start, a.goal, cfg.horizon);
             searcher.solve(&problem, StState { cell: a.start, t: 0 }, &cfg.search)
         };
         if !sol.found() {

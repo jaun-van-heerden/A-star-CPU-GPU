@@ -1,0 +1,74 @@
+# lazystar
+
+A generic A* engine with lazy validity evaluation, written in Rust. It comes
+with domains for robot arms, AGV fleets (space-time) and drone swarms.
+
+* [Requirements](docs/REQUIREMENTS.md): the domain analysis, plus FR/NFR IDs and how each is verified
+* [Design](docs/DESIGN.md): architecture, the algorithm, and the ADRs
+* [Benchmark results](bench/RESULTS.md)
+
+```
+lazystar/            core engine: Problem trait + Searcher (0 deps, no unsafe)
+lazystar-domains/    arm, grid2d, voxel3d, spacetime, mapf
+  examples/bench.rs  benchmarks (NFR-1)
+  tests/             domain verification
+bench/py_compare.py  Python baseline for the arm collision check
+```
+
+## Quick start
+
+```rust
+use lazystar::{Config, Searcher};
+use lazystar_domains::arm::{ArmProblem, ArmSpec, Circle};
+
+let mut spec = ArmSpec::new([1.0, 0.8, 0.6], 72);          // 3 links, 5° steps
+spec.circles.push(Circle { center: [1.2, 1.0], radius: 0.3 });
+let problem = ArmProblem::new(spec, [10, 30, 40]);         // goal
+let sol = Searcher::new().solve(&problem, [50, 36, 36], &Config::lazy());
+```
+
+To add a new domain, implement `lazystar::Problem`. To add a new space-time
+substrate (a road graph, a hex grid, and so on), implement
+`spatial::SpatialGraph`; space-time planning and MAPF then work unchanged.
+
+```sh
+cargo test                                   # 38 tests
+cargo run --release --example bench          # all benchmark sections
+cargo run --release --example bench arm agv  # selected sections only
+python3 bench/py_compare.py                  # Python baseline (from the repo root: rust/bench/...)
+```
+
+## Verification status (v1)
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| FR-1 to FR-11 (core) | ✅ | 11 unit tests, including optimality vs brute-force Dijkstra on 300 random grids with random invalid edges, the at-most-once check counts, and lazy recovery from an invalid cheapest edge |
+| FR-12/13/15 (space-time, MAPF, drones) | ✅ | 10 tests, including an independent conflict checker and heuristic admissibility vs blind Dijkstra |
+| FR-14 (arm) | ✅ | 11 tests, including regressions for every Python defect in REQUIREMENTS §7 |
+| NFR-1 throughput ≥ 1 M exp/s | ✅ | 4.7–5.8 M exp/s on grids up to 2048² |
+| NFR-1 arm check ≥ 20× Python | ✅ | 90–340 ns vs 16–27 µs per check (**80–180×**), while doing more work |
+| NFR-3 zero deps, no unsafe | ✅ | `lazystar/Cargo.toml`, `#![forbid(unsafe_code)]` |
+
+## What the benchmarks taught us
+
+1. **Laziness scales with dimension.** At 3 links, lazy saves about 12% of
+   checks. At 7 links, it saves 5× the checks and runs 4× faster.
+2. **The space-time heuristic must understand time.** Adding a waiting lower
+   bound cut AGV expansions 200×.
+3. **Measure before optimising.** For drones, 95% of the time was the
+   heuristic's precomputation, not the search. Lazy RRA* fixed it.
+4. **High-D arms are limited by the heuristic, not the engine.** Optimal search
+   solves only 2 of 12 random 5-link queries within 300 k expansions. Weighted
+   A* gets to 5 of 12. This is the main open problem; see the roadmap.
+
+## Roadmap (v2 candidates)
+
+* **High-D arm search:** a better heuristic (a coarse C-space distance
+  field), bidirectional search, and coarse-to-fine resolution. Plus a
+  `NoPath` vs budget-out breakdown to tell disconnected C-space apart from
+  search difficulty.
+* **CBS** for optimal and complete MAPF. It reuses this core as the low-level
+  planner.
+* **Anytime (ARA\*) and incremental (D\* Lite)** search, for replanning on board.
+* **PyO3 bindings**, so the existing Python animators can drive the Rust solver.
+* **3D spatial arm** domain.

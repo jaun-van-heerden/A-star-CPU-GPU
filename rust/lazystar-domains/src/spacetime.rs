@@ -3,8 +3,9 @@
 //! State = `(cell, t)`. One step = one tick; agents may wait. Other agents'
 //! plans are respected through a [`ReservationTable`].
 
-use crate::spatial::{distance_field, SpatialGraph};
+use crate::spatial::{ResumableDistance, SpatialGraph};
 use lazystar::{Cost, FxHashMap, FxHashSet, Problem, INFINITE};
+use std::cell::RefCell;
 
 /// A space-time state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -15,8 +16,17 @@ pub struct StState {
     pub t: u32,
 }
 
-/// Dense indexing is used up to this many `(cell, t)` slots (8 B each).
-const DENSE_LIMIT: usize = 1 << 25;
+/// Default cap on dense `(cell, t)` slots (8 B each → 32 MiB). Larger
+/// problems fall back to hashing so memory stays predictable (goal G3).
+pub const DEFAULT_DENSE_LIMIT: usize = 1 << 22;
+
+/// Source of exact cost-to-go values.
+enum Distances {
+    /// Precomputed for every cell.
+    Exact(Vec<Cost>),
+    /// Reverse Resumable A*, computed on demand.
+    Lazy(RefCell<ResumableDistance>),
+}
 
 /// Space-time occupancy committed by already-planned agents.
 #[derive(Clone, Debug, Default)]
@@ -106,34 +116,61 @@ pub struct SpaceTimeProblem<'a, G: ?Sized> {
     horizon: u32,
     /// Earliest arrival time from which parking at the goal is safe.
     earliest_goal_time: u32,
-    dist: Vec<Cost>,
+    dist: Distances,
     max_step: Cost,
+    min_tick: Cost,
+    dense_limit: usize,
 }
 
 impl<'a, G: SpatialGraph + ?Sized> SpaceTimeProblem<'a, G> {
-    /// Build a problem. Computes the goal's distance field (backward Dijkstra).
+    /// Build a problem for an agent starting at `start`. Cost-to-go is
+    /// computed lazily by Reverse Resumable A* aimed at `start`.
     ///
     /// Separation is handled entirely by the reservation table (reservations
     /// are inflated by each agent's radius when reserved), so the agent itself
     /// is checked as a single cell.
-    pub fn new(graph: &'a G, reservations: &'a ReservationTable, goal: u32, horizon: u32) -> Self {
-        Self::with_distance_field(graph, reservations, goal, horizon, distance_field(graph, goal))
+    pub fn new(graph: &'a G, reservations: &'a ReservationTable, start: u32, goal: u32, horizon: u32) -> Self {
+        let rra = ResumableDistance::new(graph, goal, start);
+        Self::build(graph, reservations, goal, horizon, Distances::Lazy(RefCell::new(rra)))
     }
 
-    /// Build a problem with a precomputed distance field (reuse across queries
-    /// that share a goal).
-    pub fn with_distance_field(
-        graph: &'a G,
-        reservations: &'a ReservationTable,
-        goal: u32,
-        horizon: u32,
-        dist: Vec<Cost>,
-    ) -> Self {
+    /// Build a problem with a precomputed distance field, e.g. from
+    /// [`distance_field`](crate::spatial::distance_field), reused across
+    /// queries that share a goal.
+    pub fn with_distance_field(graph: &'a G, reservations: &'a ReservationTable, goal: u32, horizon: u32, dist: Vec<Cost>) -> Self {
         assert_eq!(dist.len(), graph.num_cells());
+        Self::build(graph, reservations, goal, horizon, Distances::Exact(dist))
+    }
+
+    /// Change the dense-index slot cap (default [`DEFAULT_DENSE_LIMIT`]).
+    pub fn with_dense_limit(mut self, slots: usize) -> Self {
+        self.dense_limit = slots;
+        self
+    }
+
+    fn build(graph: &'a G, reservations: &'a ReservationTable, goal: u32, horizon: u32, dist: Distances) -> Self {
         // Reservations are already inflated, so only the goal cell matters:
         // parking is safe once no earlier agent ever comes within its radius.
         let earliest_goal_time = reservations.free_after(goal).unwrap_or(u32::MAX);
-        SpaceTimeProblem { graph, reservations, goal, horizon, earliest_goal_time, dist, max_step: graph.max_step_cost() }
+        SpaceTimeProblem {
+            graph,
+            reservations,
+            goal,
+            horizon,
+            earliest_goal_time,
+            dist,
+            max_step: graph.max_step_cost(),
+            min_tick: graph.min_tick_cost(),
+            dense_limit: DEFAULT_DENSE_LIMIT,
+        }
+    }
+
+    #[inline]
+    fn cost_to_go(&self, cell: u32) -> Cost {
+        match &self.dist {
+            Distances::Exact(v) => v[cell as usize],
+            Distances::Lazy(r) => r.borrow_mut().distance(self.graph, cell),
+        }
     }
 
     /// Earliest time at which this agent may finish (`u32::MAX` if never).
@@ -157,16 +194,20 @@ impl<G: SpatialGraph + ?Sized> Problem for SpaceTimeProblem<'_, G> {
 
     #[inline]
     fn heuristic(&self, s: &StState) -> Cost {
-        let d = self.dist[s.cell as usize];
+        let d = self.cost_to_go(s.cell);
         if d == INFINITE {
             return INFINITE;
         }
         // Prune states that cannot reach the goal before the horizon.
         let min_steps = d.div_ceil(self.max_step);
-        if s.t as u64 + min_steps as u64 > self.horizon as u64 {
+        if s.t as u64 + min_steps as u64 > self.horizon as u64 || self.earliest_goal_time > self.horizon {
             return INFINITE;
         }
-        d
+        // Time-aware bound: if the goal only becomes safe at T, at least
+        // (T - t) more ticks must be paid for. Max of two consistent
+        // heuristics is consistent.
+        let wait = self.earliest_goal_time.saturating_sub(s.t).saturating_mul(self.min_tick);
+        d.max(wait)
     }
 
     #[inline]
@@ -187,7 +228,7 @@ impl<G: SpatialGraph + ?Sized> Problem for SpaceTimeProblem<'_, G> {
     #[inline]
     fn dense_capacity(&self) -> Option<usize> {
         let cap = self.graph.num_cells().checked_mul(self.horizon as usize + 1)?;
-        (cap <= DENSE_LIMIT).then_some(cap)
+        (cap <= self.dense_limit).then_some(cap)
     }
 
     #[inline]
