@@ -11,8 +11,11 @@
 //!
 //! Recommended policy: [`lazystar::Evaluation::Lazy`].
 
-use lazystar::{Cost, Problem};
+use lazystar::{Cost, Problem, INFINITE};
 use lazystar_certify::{BoxDomain, Region};
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::f64::consts::{PI, TAU};
 
 /// Joint-index configuration.
@@ -531,6 +534,229 @@ impl<const D: usize> ArmProblem<D> {
             }
         }
         None
+    }
+}
+
+impl<const D: usize> ArmProblem<D> {
+    /// The **relaxed sub-arm**: the first `K` links with the same base,
+    /// obstacles, radius, fold limit, joint limits and weights.
+    ///
+    /// Every constraint of the sub-arm is a constraint of this arm, so any
+    /// valid configuration or motion here projects to a valid one there.
+    /// For motions this holds only because the sub-arm **inherits this
+    /// arm's edge sub-interval counts**: its own reach would give fewer
+    /// sub-intervals and larger margins, so it could reject a motion this
+    /// arm accepts. That would break the relaxation and make the sub-arm
+    /// heuristic inadmissible.
+    pub fn sub_arm<const K: usize>(&self) -> ArmProblem<K> {
+        assert!((1..=D).contains(&K), "sub-arm needs 1 <= K <= D");
+        let sp = &self.spec;
+        let spec = ArmSpec {
+            lengths: std::array::from_fn(|i| sp.lengths[i]),
+            link_radius: sp.link_radius,
+            resolution: sp.resolution,
+            limits: std::array::from_fn(|i| sp.limits[i]),
+            wrap: std::array::from_fn(|i| sp.wrap[i]),
+            weights: std::array::from_fn(|i| sp.weights[i]),
+            fold_limit: sp.fold_limit,
+            base: sp.base,
+            circles: sp.circles.clone(),
+            walls: sp.walls.clone(),
+        };
+        let mut sub = ArmProblem::new(spec, std::array::from_fn(|i| self.goal[i]));
+        sub.samples = std::array::from_fn(|i| self.samples[i]);
+        sub
+    }
+}
+
+/// Reverse Resumable A* over the sub-arm state space (dense index).
+struct SubArmDistance<const K: usize> {
+    res: usize,
+    target: [u16; K],
+    g: Vec<Cost>,
+    closed: Vec<bool>,
+    /// 0 = unknown, 1 = valid, 2 = invalid (sub-arm vertex check).
+    vertex: Vec<u8>,
+    open: BinaryHeap<Reverse<(Cost, Cost, u32)>>,
+    buf: Vec<([u16; K], Cost)>,
+    expansions: u64,
+}
+
+impl<const K: usize> SubArmDistance<K> {
+    fn new(sub: &ArmProblem<K>, target: [u16; K]) -> Self {
+        let res = sub.spec.resolution as usize;
+        let n = res.pow(K as u32);
+        let mut d = SubArmDistance {
+            res,
+            target,
+            g: vec![INFINITE; n],
+            closed: vec![false; n],
+            vertex: vec![0; n],
+            open: BinaryHeap::new(),
+            buf: Vec::with_capacity(2 * K),
+            expansions: 0,
+        };
+        let goal = sub.goal;
+        if sub.vertex_valid(&goal) {
+            let gi = d.index(&goal);
+            d.g[gi] = 0;
+            d.open.push(Reverse((d.toward_target(sub, &goal), 0, gi as u32)));
+        }
+        d
+    }
+
+    #[inline]
+    fn index(&self, s: &[u16; K]) -> usize {
+        s.iter().rev().fold(0, |acc, &v| acc * self.res + v as usize)
+    }
+
+    #[inline]
+    fn decode(&self, mut i: usize) -> [u16; K] {
+        std::array::from_fn(|_| {
+            let v = (i % self.res) as u16;
+            i /= self.res;
+            v
+        })
+    }
+
+    /// Consistent guide for the backward search: weighted wrap-aware L1 to
+    /// the target (the forward query's start).
+    #[inline]
+    fn toward_target(&self, sub: &ArmProblem<K>, s: &[u16; K]) -> Cost {
+        let res = sub.spec.resolution;
+        (0..K)
+            .map(|j| {
+                let d = s[j].abs_diff(self.target[j]);
+                let d = if sub.spec.wrap[j] { d.min(res - d) } else { d };
+                sub.spec.weights[j] * d as Cost
+            })
+            .sum()
+    }
+
+    /// Exact cost from `s` to the sub-arm goal (`INFINITE` if unreachable).
+    fn distance(&mut self, sub: &ArmProblem<K>, s: &[u16; K]) -> Cost {
+        let want = self.index(s);
+        if self.closed[want] {
+            return self.g[want];
+        }
+        while let Some(Reverse((_, gc, c))) = self.open.pop() {
+            let c = c as usize;
+            if self.closed[c] || gc > self.g[c] {
+                continue;
+            }
+            self.closed[c] = true;
+            self.expansions += 1;
+            let cs = self.decode(c);
+            let mut buf = std::mem::take(&mut self.buf);
+            buf.clear();
+            sub.successors(&cs, &mut buf);
+            for &(n, w) in &buf {
+                let ni = self.index(&n);
+                let ng = gc + w;
+                if self.closed[ni] || ng >= self.g[ni] {
+                    continue;
+                }
+                if self.vertex[ni] == 0 {
+                    self.vertex[ni] = if sub.vertex_valid(&n) { 1 } else { 2 };
+                }
+                // The edge check is symmetric (same sub-interval centres and
+                // margins in both directions), so checking c -> n also
+                // certifies the forward motion n -> c.
+                if self.vertex[ni] == 2 || !sub.edge_valid(&cs, &n) {
+                    continue;
+                }
+                self.g[ni] = ng;
+                self.open.push(Reverse((ng + self.toward_target(sub, &n), ng, ni as u32)));
+            }
+            self.buf = buf;
+            if c == want {
+                return gc;
+            }
+        }
+        INFINITE
+    }
+}
+
+/// An arm problem guided by the **sub-arm additive heuristic**:
+///
+/// `h(s) = d_K(s[..K]) + Σ_{j ≥ K} wⱼ·|Δⱼ|`
+///
+/// where `d_K` is the exact cost-to-go of the relaxed `K`-link sub-arm
+/// ([`ArmProblem::sub_arm`]), computed lazily by Reverse Resumable A*.
+///
+/// * **Admissible:** any full path projects to a valid sub-arm path plus
+///   moves of the remaining joints, each costing at least their weighted
+///   Manhattan distance.
+/// * **Consistent:** a valid move on joint `j < K` is a valid sub-arm move of
+///   cost `wⱼ` (triangle inequality on `d_K`); a move on `j ≥ K` changes the
+///   second term by at most `wⱼ`.
+/// * **Never weaker than** the plain weighted Manhattan heuristic.
+/// * `d_K = ∞` **proves** the query impossible, and those states are pruned.
+///
+/// The sub-arm space is indexed densely (`resolution^K` entries), so `K` is
+/// capped at `resolution^K ≤ 2²⁴`. With 72 steps per joint that means K ≤ 3.
+pub struct SubArmHeuristic<'a, const D: usize, const K: usize> {
+    full: &'a ArmProblem<D>,
+    sub: ArmProblem<K>,
+    dist: RefCell<SubArmDistance<K>>,
+}
+
+impl<'a, const D: usize, const K: usize> SubArmHeuristic<'a, D, K> {
+    /// Guide the search from `start` to `full`'s goal.
+    pub fn new(full: &'a ArmProblem<D>, start: ArmState<D>) -> Self {
+        assert!(K >= 1 && K < D, "need 1 <= K < D");
+        assert!((full.spec.resolution as usize).checked_pow(K as u32).is_some_and(|n| n <= 1 << 24), "resolution^K too large for a dense sub-arm index");
+        let sub = full.sub_arm::<K>();
+        let dist = SubArmDistance::new(&sub, std::array::from_fn(|i| start[i]));
+        SubArmHeuristic { full, sub, dist: RefCell::new(dist) }
+    }
+
+    /// Sub-arm states settled so far (work done by the heuristic).
+    pub fn sub_expansions(&self) -> u64 {
+        self.dist.borrow().expansions
+    }
+
+    /// Exact sub-arm cost-to-go of `s`'s first `K` joints.
+    pub fn sub_distance(&self, s: &ArmState<D>) -> Cost {
+        self.dist.borrow_mut().distance(&self.sub, &std::array::from_fn(|i| s[i]))
+    }
+}
+
+impl<const D: usize, const K: usize> Problem for SubArmHeuristic<'_, D, K> {
+    type State = ArmState<D>;
+
+    #[inline]
+    fn successors(&self, s: &ArmState<D>, out: &mut Vec<(ArmState<D>, Cost)>) {
+        self.full.successors(s, out)
+    }
+
+    fn heuristic(&self, s: &ArmState<D>) -> Cost {
+        let d = self.sub_distance(s);
+        if d == INFINITE {
+            return INFINITE;
+        }
+        let sp = &self.full.spec;
+        let rest: Cost = (K..D)
+            .map(|j| {
+                let d = s[j].abs_diff(self.full.goal[j]);
+                let d = if sp.wrap[j] { d.min(sp.resolution - d) } else { d };
+                sp.weights[j] * d as Cost
+            })
+            .sum();
+        d + rest
+    }
+
+    #[inline]
+    fn is_goal(&self, s: &ArmState<D>) -> bool {
+        self.full.is_goal(s)
+    }
+    #[inline]
+    fn vertex_valid(&self, s: &ArmState<D>) -> bool {
+        self.full.vertex_valid(s)
+    }
+    #[inline]
+    fn edge_valid(&self, a: &ArmState<D>, b: &ArmState<D>) -> bool {
+        self.full.edge_valid(a, b)
     }
 }
 

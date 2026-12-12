@@ -24,9 +24,9 @@
 //! query, measured under the same concurrency for every policy.
 
 use lazystar::{Config, Cost, Problem, Searcher, Status, Weight};
-use lazystar_domains::arm::{ArmProblem, ArmSpec, ArmState, Circle, Wall};
+use lazystar_domains::arm::{ArmProblem, ArmSpec, ArmState, Circle, SubArmHeuristic, Wall};
 use std::cell::RefCell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BUDGET: u64 = 300_000;
 
@@ -60,6 +60,8 @@ struct Run {
     pops: u64,
     stale: u64,
     checks: u64,
+    /// Sub-arm states settled by the heuristic (0 for plain policies).
+    aux: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -67,19 +69,59 @@ struct QueryResult {
     truth: Truth,
     /// Forward reference expansions when it found a path (difficulty).
     reference_expansions: Option<u64>,
-    runs: Vec<Run>,
+    /// `None` where a policy does not apply (sub-arm K must be < D).
+    runs: Vec<Option<Run>>,
 }
 
-const POLICIES: [&str; 4] = ["eager", "lazy", "lazy w=2", "lazy w=5"];
+/// (name, config, sub-arm K: 0 = plain weighted Manhattan)
+const POLICIES: [(&str, u8); 7] = [
+    ("eager", 0),
+    ("lazy", 0),
+    ("lazy w=2", 0),
+    ("lazy w=5", 0),
+    ("lazy +sub2", 2),
+    ("lazy +sub3", 3),
+    ("lazy w=2 +sub3", 3),
+];
 
 fn policy(i: usize) -> Config {
     match i {
         0 => Config::default(),
-        1 => Config::lazy(),
-        2 => Config::lazy().with_weight(Weight::new(2, 1)),
+        1 | 4 | 5 => Config::lazy(),
+        2 | 6 => Config::lazy().with_weight(Weight::new(2, 1)),
         _ => Config::lazy().with_weight(Weight::new(5, 1)),
     }
     .with_max_expansions(BUDGET)
+}
+
+fn to_run<S>(sol: &lazystar::Solution<S>, time: Duration, aux: u64) -> Run {
+    let st = &sol.stats;
+    Run {
+        status: sol.status,
+        cost: sol.cost,
+        time,
+        expansions: st.expansions,
+        pushes: st.pushes,
+        pops: st.pops,
+        stale: st.stale_pops,
+        checks: st.vertex_checks + st.edge_checks,
+        aux,
+    }
+}
+
+/// Run with the sub-arm heuristic; time includes building the heuristic.
+fn run_sub<const D: usize, const K: usize>(p: &ArmProblem<D>, a: ArmState<D>, cfg: &Config, s: &mut Searcher<ArmState<D>>) -> Option<Run> {
+    if K >= D {
+        return None;
+    }
+    let t = Instant::now();
+    let guided = SubArmHeuristic::<D, K>::new(p, a);
+    let sol = s.solve(&guided, a, cfg);
+    let time = t.elapsed();
+    if sol.found() {
+        assert!(p.verify_path(&sol.path, 2), "sub-arm path failed independent sweep check");
+    }
+    Some(to_run(&sol, time, guided.sub_expansions()))
 }
 
 fn run_query<const D: usize>(base: &ArmProblem<D>, a: ArmState<D>, b: ArmState<D>, cap: u64, s: &mut Searcher<ArmState<D>>) -> QueryResult {
@@ -101,30 +143,41 @@ fn run_query<const D: usize>(base: &ArmProblem<D>, a: ArmState<D>, b: ArmState<D
             }
         }
     };
-    let runs: Vec<Run> = (0..POLICIES.len())
-        .map(|i| {
-            let sol = s.solve(&fwd, a, &policy(i));
-            if sol.found() {
-                assert!(fwd.verify_path(&sol.path, 2), "path failed independent sweep check");
+    let runs: Vec<Option<Run>> = POLICIES
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, k))| match k {
+            0 => {
+                let sol = s.solve(&fwd, a, &policy(i));
+                if sol.found() {
+                    assert!(fwd.verify_path(&sol.path, 2), "path failed independent sweep check");
+                }
+                Some(to_run(&sol, sol.stats.elapsed, 0))
             }
-            let st = &sol.stats;
-            Run {
-                status: sol.status,
-                cost: sol.cost,
-                time: st.elapsed,
-                expansions: st.expansions,
-                pushes: st.pushes,
-                pops: st.pops,
-                stale: st.stale_pops,
-                checks: st.vertex_checks + st.edge_checks,
-            }
+            2 => run_sub::<D, 2>(&fwd, a, &policy(i), s),
+            _ => run_sub::<D, 3>(&fwd, a, &policy(i), s),
         })
         .collect();
-    if truth == Truth::Unknown && runs.iter().any(|r| r.status == Status::Found) {
+    let any = |st: Status| runs.iter().flatten().any(|r| r.status == st);
+    let found = any(Status::Found);
+    let proved = any(Status::NoPath);
+    assert!(!(found && proved), "one policy found a path while another proved none exists");
+    assert!(!(found && truth == Truth::Disconnected), "a policy found a path in a reference-proven disconnected query");
+    if truth == Truth::Unknown && found {
         truth = Truth::Connected(None);
     }
-    if truth == Truth::Disconnected {
-        assert!(runs.iter().all(|r| r.status != Status::Found), "a policy found a path in a proven-disconnected query");
+    // Every policy prunes only soundly, so any NoPath is a proof.
+    if truth == Truth::Unknown && proved {
+        truth = Truth::Disconnected;
+    }
+    if let Truth::Connected(Some(opt)) = truth {
+        for (i, r) in runs.iter().enumerate() {
+            if let Some(r) = r {
+                if r.status == Status::Found && matches!(i, 0 | 1 | 4 | 5) {
+                    assert_eq!(r.cost, opt, "optimal policy {} disagrees with reference", POLICIES[i].0);
+                }
+            }
+        }
     }
     QueryResult { truth, reference_expansions, runs }
 }
@@ -229,10 +282,13 @@ fn study<const D: usize>(lengths: [f64; D], n: usize, cap: u64, threads: usize) 
     // --- Policies on connected queries -----------------------------------
     let connected: Vec<&QueryResult> = results.iter().filter(|r| matches!(r.truth, Truth::Connected(_))).collect();
     println!("\nPolicies on the {} connected queries (budget {BUDGET}):\n", connected.len());
-    println!("| policy | solved | median ms | mean ms | median expansions | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |");
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-    for (i, name) in POLICIES.iter().enumerate() {
-        let runs: Vec<(&Run, Truth)> = connected.iter().map(|q| (&q.runs[i], q.truth)).collect();
+    println!("| policy | solved | median ms | mean ms | median expansions | sub-arm states | pushes/exp | pops/exp | stale pops | checks/exp | mean cost/opt | max cost/opt |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (i, (name, _)) in POLICIES.iter().enumerate() {
+        let runs: Vec<(&Run, Truth)> = connected.iter().filter_map(|q| q.runs[i].as_ref().map(|r| (r, q.truth))).collect();
+        if runs.is_empty() {
+            continue;
+        }
         let solved: Vec<&(&Run, Truth)> = runs.iter().filter(|(r, _)| r.status == Status::Found).collect();
         let mut t: Vec<f64> = solved.iter().map(|(r, _)| r.time.as_secs_f64() * 1e3).collect();
         let mean_t = t.iter().sum::<f64>() / t.len().max(1) as f64;
@@ -247,13 +303,15 @@ fn study<const D: usize>(lengths: [f64; D], n: usize, cap: u64, threads: usize) 
         let mean_ratio = ratios.iter().sum::<f64>() / ratios.len().max(1) as f64;
         let max_ratio = ratios.iter().cloned().fold(f64::NAN, f64::max);
         let x = exp.max(1) as f64;
+        let aux = runs.iter().map(|(r, _)| r.aux).sum::<u64>() as f64 / runs.len() as f64;
         println!(
-            "| {name} | {}/{} | {:.1} | {:.1} | {:.0} | {:.2} | {:.2} | {} | {:.2} | {:.3} | {:.3} |",
+            "| {name} | {}/{} | {:.1} | {:.1} | {:.0} | {} | {:.2} | {:.2} | {} | {:.2} | {:.3} | {:.3} |",
             solved.len(),
             runs.len(),
             median(&mut t),
             mean_t,
             median(&mut e),
+            if aux > 0.0 { format!("{aux:.0}") } else { "–".into() },
             push as f64 / x,
             pop as f64 / x,
             pct(stale as usize, pop as usize),
@@ -261,14 +319,6 @@ fn study<const D: usize>(lengths: [f64; D], n: usize, cap: u64, threads: usize) 
             mean_ratio,
             max_ratio
         );
-        if i == 1 {
-            // Optimal lazy must match the reference optimum whenever it finishes.
-            for (r, t) in &solved {
-                if let Truth::Connected(Some(opt)) = t {
-                    assert_eq!(r.cost, *opt, "optimal policy disagrees with reference");
-                }
-            }
-        }
     }
 
     // --- Disconnected queries ----------------------------------------------
@@ -276,8 +326,11 @@ fn study<const D: usize>(lengths: [f64; D], n: usize, cap: u64, threads: usize) 
         println!("\nPolicies on the {disc} proven-disconnected queries:\n");
         println!("| policy | proved NoPath within budget | mean ms (all) |");
         println!("|---|---:|---:|");
-        for (i, name) in POLICIES.iter().enumerate() {
-            let runs: Vec<&Run> = results.iter().filter(|r| r.truth == Truth::Disconnected).map(|q| &q.runs[i]).collect();
+        for (i, (name, _)) in POLICIES.iter().enumerate() {
+            let runs: Vec<&Run> = results.iter().filter(|r| r.truth == Truth::Disconnected).filter_map(|q| q.runs[i].as_ref()).collect();
+            if runs.is_empty() {
+                continue;
+            }
             let proved = runs.iter().filter(|r| r.status == Status::NoPath).count();
             let mean = runs.iter().map(|r| r.time.as_secs_f64() * 1e3).sum::<f64>() / runs.len() as f64;
             println!("| {name} | {proved}/{} | {mean:.1} |", runs.len());

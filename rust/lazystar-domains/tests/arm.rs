@@ -400,3 +400,117 @@ fn shallow_penetration_between_samples_is_rejected() {
     assert!(p.valid_at(&[0.0]) && p.valid_at(&[0.125]), "both neighbouring samples look clear");
     assert!(!p.edge_valid(&[0], &[1]), "the certified edge check must reject the motion");
 }
+
+// ---- Sub-arm additive heuristic ----------------------------------------------
+
+use lazystar::{Status, INFINITE};
+use lazystar_domains::arm::SubArmHeuristic;
+
+#[test]
+fn sub_arm_is_a_relaxation() {
+    // Full-arm validity must imply sub-arm validity, for vertices and for
+    // motions of the sub-arm's joints (which relies on inherited edge
+    // sub-interval counts).
+    let p = ArmProblem::new(obstacle_course([0.7, 0.6, 0.5, 0.4, 0.3]), [0; 5]);
+    let (s2, s3) = (p.sub_arm::<2>(), p.sub_arm::<3>());
+    let mut rng = Rng(41);
+    let (mut verts, mut edges) = (0, 0);
+    for _ in 0..40_000 {
+        let s: [u16; 5] = std::array::from_fn(|_| rng.i(RES as i32) as u16);
+        if !p.vertex_valid(&s) {
+            continue;
+        }
+        verts += 1;
+        assert!(s2.vertex_valid(&[s[0], s[1]]) && s3.vertex_valid(&[s[0], s[1], s[2]]));
+        let j = rng.i(3) as usize;
+        let mut t = s;
+        t[j] = (s[j] + 1) % RES;
+        if p.vertex_valid(&t) && p.edge_valid(&s, &t) {
+            edges += 1;
+            assert!(s3.edge_valid(&[s[0], s[1], s[2]], &[t[0], t[1], t[2]]), "sub-arm rejected a valid full motion");
+            if j < 2 {
+                assert!(s2.edge_valid(&[s[0], s[1]], &[t[0], t[1]]));
+            }
+        }
+    }
+    assert!(verts > 5000 && edges > 2000, "({verts}, {edges})");
+}
+
+fn sub_arm_check<const K: usize>(seed: u64) -> (u64, u64) {
+    let base = ArmProblem::new(obstacle_course([0.8, 0.7, 0.6, 0.5]), [0; 4]);
+    let mut seed = seed;
+    let mut s = Searcher::new();
+    let (mut plain_exp, mut sub_exp, mut compared) = (0, 0, 0);
+    for _ in 0..12 {
+        let (Some(a), Some(b)) = (base.sample_valid(&mut seed, 9999), base.sample_valid(&mut seed, 9999)) else { continue };
+        let mut p = base.clone();
+        p.set_goal(b);
+        let guided = SubArmHeuristic::<4, K>::new(&p, a);
+        // Dominance and consistency on random valid edges near the query.
+        let mut rng = Rng(seed);
+        for _ in 0..300 {
+            let x: [u16; 4] = std::array::from_fn(|_| rng.i(RES as i32) as u16);
+            if !p.vertex_valid(&x) {
+                continue;
+            }
+            let hx = guided.heuristic(&x);
+            assert!(hx >= p.heuristic(&x), "must dominate weighted Manhattan");
+            let mut out = Vec::new();
+            p.successors(&x, &mut out);
+            for (y, c) in out {
+                if hx != INFINITE && p.vertex_valid(&y) && p.edge_valid(&x, &y) {
+                    let hy = guided.heuristic(&y);
+                    assert!(hy != INFINITE && hx <= c + hy, "inconsistent: h(x)={hx} > {c} + h(y)={hy}");
+                }
+            }
+        }
+        let cfg = Config::lazy().with_max_expansions(400_000);
+        let plain = s.solve(&p, a, &cfg);
+        let sub = s.solve(&guided, a, &cfg);
+        if plain.status == Status::Found && sub.status == Status::Found {
+            assert_eq!(plain.cost, sub.cost, "both optimal");
+            assert!(p.verify_path(&sub.path, 2));
+            plain_exp += plain.stats.expansions;
+            sub_exp += sub.stats.expansions;
+            compared += 1;
+        }
+        if plain.status == Status::Found {
+            assert_eq!(sub.status, Status::Found, "sub-arm search must not lose a path");
+        }
+        if sub.status == Status::NoPath {
+            assert_ne!(plain.status, Status::Found, "sub-arm NoPath must be a real proof");
+        }
+    }
+    assert!(compared >= 4, "exercise solvable queries ({compared})");
+    (plain_exp, sub_exp)
+}
+
+#[test]
+fn sub_arm_heuristic_is_admissible_consistent_and_stronger() {
+    let (p2, s2) = sub_arm_check::<2>(5);
+    let (p3, s3) = sub_arm_check::<3>(5);
+    assert_eq!(p2, p3, "same queries, so plain search must be identical (determinism)");
+    assert!(s2 <= p2 && s3 <= s2, "expansions: plain {p2}, K=2 {s2}, K=3 {s3}");
+}
+
+#[test]
+fn sub_arm_proves_impossible_queries_instantly() {
+    // Point posts at 90° and 270°, 0.5 from the base, trap link 0 in one
+    // half-plane. Going from 0° to 180° is impossible. Plain A* must
+    // exhaust the whole reachable component to prove it; the K = 1
+    // heuristic proves it before the first expansion.
+    let mut spec = ArmSpec::new([1.0, 0.8, 0.6], RES);
+    spec.circles.push(Circle { center: [0.0, 0.5], radius: 0.0 });
+    spec.circles.push(Circle { center: [0.0, -0.5], radius: 0.0 });
+    let (start, goal) = ([0, STRAIGHT, STRAIGHT], [RES / 2, STRAIGHT, STRAIGHT]);
+    let p = ArmProblem::new(spec, goal);
+    assert!(p.vertex_valid(&start) && p.vertex_valid(&goal));
+    let mut s = Searcher::new();
+    let plain = s.solve(&p, start, &Config::lazy());
+    let guided = SubArmHeuristic::<3, 1>::new(&p, start);
+    let sub = s.solve(&guided, start, &Config::lazy());
+    assert_eq!(plain.status, Status::NoPath);
+    assert_eq!(sub.status, Status::NoPath);
+    assert_eq!(sub.stats.expansions, 0);
+    assert!(plain.stats.expansions > 10_000, "plain search had to exhaust ({})", plain.stats.expansions);
+}
