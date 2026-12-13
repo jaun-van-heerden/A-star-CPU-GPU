@@ -471,7 +471,7 @@ fn floor(w: u32, h: u32, kind: u32, seed: u64) -> Grid2D {
 }
 
 /// Start a fleet. Request: `[width, height, map_kind (0 warehouse, 1 open,
-/// 2 corridors), agents, horizon, turn_penalty, seed]`. Answer: `[width,
+/// 2 corridors), agents, horizon (0 = automatic), turn_penalty, seed]`. Answer: `[width,
 /// height, blocked[width·height]]`.
 #[no_mangle]
 pub extern "C" fn fleet_init() -> i32 {
@@ -482,7 +482,7 @@ pub extern "C" fn fleet_init() -> i32 {
     }
     let g = floor(w, h, v[2] as u32, v[6] as u64);
     let blocked: Vec<f64> = (0..w * h).map(|c| f64::from(u8::from(!g.is_free(c)))).collect();
-    let cfg = FleetConfig { horizon: (v[4] as u32).max(8), turn_penalty: v[5].max(0.0) as Cost, ..FleetConfig::default() };
+    let cfg = FleetConfig { horizon: v[4] as u32, turn_penalty: v[5].max(0.0) as Cost, ..FleetConfig::default() };
     let fleet = Fleet::new(g, v[3] as usize, v[6] as u64, cfg);
     FLEET.with(|f| *f.borrow_mut() = Some(fleet));
     let mut out = vec![w as f64, h as f64];

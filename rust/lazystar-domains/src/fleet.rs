@@ -39,7 +39,10 @@ pub struct FleetAgent {
 /// Fleet settings.
 #[derive(Clone, Debug)]
 pub struct FleetConfig {
-    /// Planning horizon in ticks.
+    /// Planning horizon in ticks; 0 = automatic, `2 × (width + height)`.
+    /// Targets further than the horizon are correctly pruned as
+    /// unreachable, so a horizon too small for the floor makes robots wait
+    /// forever (the old fixed default of 96 did this on a 128 × 96 floor).
     pub horizon: u32,
     /// Extra cost per change of heading (0 = off).
     pub turn_penalty: Cost,
@@ -49,7 +52,7 @@ pub struct FleetConfig {
 
 impl Default for FleetConfig {
     fn default() -> Self {
-        FleetConfig { horizon: 96, turn_penalty: 0, search: Config::default().with_max_expansions(200_000) }
+        FleetConfig { horizon: 0, turn_penalty: 0, search: Config::default().with_max_expansions(200_000) }
     }
 }
 
@@ -91,7 +94,10 @@ pub struct Fleet {
 impl Fleet {
     /// Place `n` agents on distinct free cells with distinct targets and plan
     /// them all.
-    pub fn new(graph: Grid2D, n: usize, seed: u64, cfg: FleetConfig) -> Self {
+    pub fn new(graph: Grid2D, n: usize, seed: u64, mut cfg: FleetConfig) -> Self {
+        if cfg.horizon == 0 {
+            cfg.horizon = 2 * (graph.width() + graph.height());
+        }
         let mut f = Fleet {
             graph,
             agents: Vec::with_capacity(n),
@@ -238,6 +244,25 @@ mod tests {
             assert_eq!(f.stats.conflicts, 0, "turn penalty {turn_penalty}");
             assert!(f.stats.deliveries > 100, "deliveries {}", f.stats.deliveries);
         }
+    }
+
+    #[test]
+    fn default_horizon_fits_large_floors() {
+        // Regression: a fixed 96-tick horizon made far targets unreachable on
+        // big floors, so robots waited forever.
+        let mut g = Grid2D::new(140, 12, Connectivity::Four);
+        for x in (10..130).step_by(10) {
+            for y in 0..10 {
+                g.set_blocked(x, y, true);
+            }
+        }
+        let mut f = Fleet::new(g, 6, 1, FleetConfig::default());
+        for _ in 0..600 {
+            f.step();
+        }
+        assert_eq!(f.stats.conflicts, 0);
+        assert_eq!(f.stats.failed, 0, "no robot should be stranded by the horizon");
+        assert!(f.stats.deliveries >= 6);
     }
 
     #[test]

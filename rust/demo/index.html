@@ -368,7 +368,7 @@ function fleetState(out) {
 }
 function fleetInit() {
   const [w, h] = MAPS[F.map];
-  const g = call('fleet_init', [w, h, F.map, F.n, 96, F.turn, F.seed]);
+  const g = call('fleet_init', [w, h, F.map, F.n, 0, F.turn, F.seed]);
   F.w = g[0]; F.h = g[1]; F.blocked = g.slice(2);
   F.cur = fleetState(call('fleet_step', [], 0)); F.prev = F.cur; F.tickT = performance.now(); F.inited = true; F.sel = -1; F.ms = 0;
   fleetReadouts(); fleetControls();
