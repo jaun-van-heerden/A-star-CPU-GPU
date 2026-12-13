@@ -1,0 +1,10 @@
+[package]
+name = "lazystar-domains"
+description = "Robot arm, AGV space-time and drone swarm domains for lazystar."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lazystar = { path = "../lazystar" }
+lazystar-certify = { path = "../lazystar-certify" }

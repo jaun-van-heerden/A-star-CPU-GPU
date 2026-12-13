@@ -1,0 +1,238 @@
+//! Space-time planning over any [`SpatialGraph`] [FR-12].
+//!
+//! State = `(cell, t)`. One step = one tick; agents may wait. Other agents'
+//! plans are respected through a [`ReservationTable`].
+
+use crate::spatial::{ResumableDistance, SpatialGraph};
+use lazystar::{Cost, FxHashMap, FxHashSet, Problem, INFINITE};
+use std::cell::RefCell;
+
+/// A space-time state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StState {
+    /// Spatial cell.
+    pub cell: u32,
+    /// Time step.
+    pub t: u32,
+}
+
+/// Default cap on dense `(cell, t)` slots (8 B each → 32 MiB). Larger
+/// problems fall back to hashing so memory stays predictable (goal G3).
+pub const DEFAULT_DENSE_LIMIT: usize = 1 << 22;
+
+/// Source of exact cost-to-go values.
+enum Distances {
+    /// Precomputed for every cell.
+    Exact(Vec<Cost>),
+    /// Reverse Resumable A*, computed on demand.
+    Lazy(RefCell<ResumableDistance>),
+}
+
+/// Space-time occupancy committed by already-planned agents.
+#[derive(Clone, Debug, Default)]
+pub struct ReservationTable {
+    vertex: FxHashSet<(u32, u32)>,
+    /// `(from, to, t)`: someone moves `from → to` between `t` and `t+1`.
+    edge: FxHashSet<(u32, u32, u32)>,
+    /// Cell occupied forever from this time (an agent parked at its goal).
+    parked: FxHashMap<u32, u32>,
+    /// Latest reserved time per cell (parking excluded).
+    latest: FxHashMap<u32, u32>,
+}
+
+impl ReservationTable {
+    /// Empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remove all reservations.
+    pub fn clear(&mut self) {
+        self.vertex.clear();
+        self.edge.clear();
+        self.parked.clear();
+        self.latest.clear();
+    }
+
+    /// Whether `cell` is free at time `t`.
+    #[inline]
+    pub fn vertex_free(&self, cell: u32, t: u32) -> bool {
+        !self.vertex.contains(&(cell, t)) && self.parked.get(&cell).is_none_or(|&t0| t < t0)
+    }
+
+    /// Whether moving `from → to` between `t` and `t+1` avoids a head-on swap.
+    #[inline]
+    pub fn edge_free(&self, from: u32, to: u32, t: u32) -> bool {
+        !self.edge.contains(&(to, from, t))
+    }
+
+    /// Time after which `cell` is never reserved again, or `None` if it is
+    /// parked on forever.
+    pub fn free_after(&self, cell: u32) -> Option<u32> {
+        if self.parked.contains_key(&cell) {
+            return None;
+        }
+        Some(self.latest.get(&cell).map_or(0, |&t| t + 1))
+    }
+
+    /// Reserve a path given as one cell per tick starting at `t = 0`,
+    /// inflated by `radius` (agents stay ≥ `radius + 1` cells apart).
+    /// With `park`, the final cell stays occupied forever.
+    pub fn reserve_path<G: SpatialGraph + ?Sized>(&mut self, graph: &G, path: &[u32], radius: u32, park: bool) {
+        let mut fp = Vec::new();
+        for (t, &c) in path.iter().enumerate() {
+            fp.clear();
+            graph.footprint(c, radius, &mut fp);
+            for &f in &fp {
+                self.vertex.insert((f, t as u32));
+                let e = self.latest.entry(f).or_insert(0);
+                *e = (*e).max(t as u32);
+            }
+        }
+        for (t, w) in path.windows(2).enumerate() {
+            if w[0] != w[1] {
+                self.edge.insert((w[0], w[1], t as u32));
+            }
+        }
+        if park {
+            if let Some(&last) = path.last() {
+                let t_end = (path.len() - 1) as u32;
+                fp.clear();
+                graph.footprint(last, radius, &mut fp);
+                for &f in &fp {
+                    let e = self.parked.entry(f).or_insert(t_end);
+                    *e = (*e).min(t_end);
+                }
+            }
+        }
+    }
+}
+
+/// Single-agent space-time problem against a reservation table.
+pub struct SpaceTimeProblem<'a, G: ?Sized> {
+    graph: &'a G,
+    reservations: &'a ReservationTable,
+    goal: u32,
+    horizon: u32,
+    /// Earliest arrival time from which parking at the goal is safe.
+    earliest_goal_time: u32,
+    dist: Distances,
+    max_step: Cost,
+    min_tick: Cost,
+    dense_limit: usize,
+}
+
+impl<'a, G: SpatialGraph + ?Sized> SpaceTimeProblem<'a, G> {
+    /// Build a problem for an agent starting at `start`. Cost-to-go is
+    /// computed lazily by Reverse Resumable A* aimed at `start`.
+    ///
+    /// Separation is handled entirely by the reservation table (reservations
+    /// are inflated by each agent's radius when reserved), so the agent itself
+    /// is checked as a single cell.
+    pub fn new(graph: &'a G, reservations: &'a ReservationTable, start: u32, goal: u32, horizon: u32) -> Self {
+        let rra = ResumableDistance::new(graph, goal, start);
+        Self::build(graph, reservations, goal, horizon, Distances::Lazy(RefCell::new(rra)))
+    }
+
+    /// Build a problem with a precomputed distance field, e.g. from
+    /// [`distance_field`](crate::spatial::distance_field), reused across
+    /// queries that share a goal.
+    pub fn with_distance_field(graph: &'a G, reservations: &'a ReservationTable, goal: u32, horizon: u32, dist: Vec<Cost>) -> Self {
+        assert_eq!(dist.len(), graph.num_cells());
+        Self::build(graph, reservations, goal, horizon, Distances::Exact(dist))
+    }
+
+    /// Change the dense-index slot cap (default [`DEFAULT_DENSE_LIMIT`]).
+    pub fn with_dense_limit(mut self, slots: usize) -> Self {
+        self.dense_limit = slots;
+        self
+    }
+
+    fn build(graph: &'a G, reservations: &'a ReservationTable, goal: u32, horizon: u32, dist: Distances) -> Self {
+        // Reservations are already inflated, so only the goal cell matters:
+        // parking is safe once no earlier agent ever comes within its radius.
+        let earliest_goal_time = reservations.free_after(goal).unwrap_or(u32::MAX);
+        SpaceTimeProblem {
+            graph,
+            reservations,
+            goal,
+            horizon,
+            earliest_goal_time,
+            dist,
+            max_step: graph.max_step_cost(),
+            min_tick: graph.min_tick_cost(),
+            dense_limit: DEFAULT_DENSE_LIMIT,
+        }
+    }
+
+    #[inline]
+    fn cost_to_go(&self, cell: u32) -> Cost {
+        match &self.dist {
+            Distances::Exact(v) => v[cell as usize],
+            Distances::Lazy(r) => r.borrow_mut().distance(self.graph, cell),
+        }
+    }
+
+    /// Earliest time at which this agent may finish (`u32::MAX` if never).
+    pub fn earliest_goal_time(&self) -> u32 {
+        self.earliest_goal_time
+    }
+}
+
+impl<G: SpatialGraph + ?Sized> Problem for SpaceTimeProblem<'_, G> {
+    type State = StState;
+
+    #[inline]
+    fn successors(&self, s: &StState, out: &mut Vec<(StState, Cost)>) {
+        if s.t >= self.horizon {
+            return;
+        }
+        let t = s.t + 1;
+        out.push((StState { cell: s.cell, t }, self.graph.wait_cost()));
+        self.graph.for_each_neighbor(s.cell, |c, w| out.push((StState { cell: c, t }, w)));
+    }
+
+    #[inline]
+    fn heuristic(&self, s: &StState) -> Cost {
+        let d = self.cost_to_go(s.cell);
+        if d == INFINITE {
+            return INFINITE;
+        }
+        // Prune states that cannot reach the goal before the horizon.
+        let min_steps = d.div_ceil(self.max_step);
+        if s.t as u64 + min_steps as u64 > self.horizon as u64 || self.earliest_goal_time > self.horizon {
+            return INFINITE;
+        }
+        // Time-aware bound: if the goal only becomes safe at T, at least
+        // (T - t) more ticks must be paid for. Max of two consistent
+        // heuristics is consistent.
+        let wait = self.earliest_goal_time.saturating_sub(s.t).saturating_mul(self.min_tick);
+        d.max(wait)
+    }
+
+    #[inline]
+    fn is_goal(&self, s: &StState) -> bool {
+        s.cell == self.goal && s.t >= self.earliest_goal_time
+    }
+
+    #[inline]
+    fn vertex_valid(&self, s: &StState) -> bool {
+        self.graph.is_free(s.cell) && self.reservations.vertex_free(s.cell, s.t)
+    }
+
+    #[inline]
+    fn edge_valid(&self, a: &StState, b: &StState) -> bool {
+        a.cell == b.cell || self.reservations.edge_free(a.cell, b.cell, a.t)
+    }
+
+    #[inline]
+    fn dense_capacity(&self) -> Option<usize> {
+        let cap = self.graph.num_cells().checked_mul(self.horizon as usize + 1)?;
+        (cap <= self.dense_limit).then_some(cap)
+    }
+
+    #[inline]
+    fn dense_index(&self, s: &StState) -> usize {
+        s.t as usize * self.graph.num_cells() + s.cell as usize
+    }
+}

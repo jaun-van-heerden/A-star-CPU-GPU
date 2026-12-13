@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["lazystar", "lazystar-certify", "lazystar-domains", "lazystar-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = false
+
+[profile.test]
+opt-level = 2
+
+# Small WebAssembly build for the demo page:
+#   cargo build -p lazystar-wasm --target wasm32-unknown-unknown --profile wasm
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+panic = "abort"

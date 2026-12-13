@@ -1,0 +1,630 @@
+<title>Lazy arm planner</title>
+<meta name="claude:search" content="An interactive motion-planning lab running a Rust A* engine compiled to WebAssembly. Robot arm view: drag obstacles and poses, switch eager or lazy search, sub-arm heuristics, weighted A*, turn penalties and shortcut smoothing. AGV fleet view: warehouse robots plan collision-free in space and time. Drone swarm view: a 3D swarm flies between formations around towers while keeping its distance. A planning sandbox like a robotics lab instrument.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE everyday technical: a lab instrument you can play with
+   IDEA a robotics bench instrument: the workcell on the left, the planner's joint-space "mind" on the right, readouts across the top
+   PICTURE the live workcell (arm, obstacles, ghost poses, animated motion) beside the C-space map of expansions and collisions
+   COLOUR aluminium ground, black ink, orange pointer for goal/search, steel blue for start; night graphite
+   TYPE Geist throughout, tabular numerals in readouts
+   LAYOUT laptop: title + readouts, two square panels side by side, controls under; phone: title, workcell, map, controls */
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--panel:light-dark(#f6f6f7,#1d1f22);--ink:light-dark(#111214,#eceef1);--muted:light-dark(#5b5f66,#a2a7af);--line:light-dark(#c9ccd1,#33363b);--orange:#ff4f00;--blue:light-dark(#1f5fbf,#6aa4ff);--free:light-dark(#fbfbfc,#24272b);--blocked:light-dark(#c4c7cc,#3a3e44);--bad:light-dark(#b3261e,#ff6b5e)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 Geist,system-ui,sans-serif;overflow-x:clip}
+.wrap{max-width:1240px;margin:0 auto;padding-block:clamp(18px,3vw,36px);padding-left:max(4vw,16px,env(safe-area-inset-left,0px));padding-right:max(4vw,16px,env(safe-area-inset-right,0px))}
+header{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px 24px;align-items:end}
+h1{font-size:clamp(32px,4.4vw,48px);line-height:1.05;letter-spacing:-.02em;margin:0;font-weight:700}
+.sub{color:var(--muted);margin:6px 0 0;max-width:60ch}
+.read{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5em,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-top:18px}
+.read div{background:var(--panel);padding:10px 12px}
+.read b{display:block;font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;letter-spacing:-.01em}
+.read span{font-size:13px;color:var(--muted)}
+.read .st b{color:var(--orange)}
+.read .st.ok b{color:var(--ink)}
+@media(max-width:600px){.read .st{grid-column:1/-1}}
+.stage{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;margin-top:16px}
+.pane{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}
+.pane h2{font-size:15px;font-weight:600;margin:0 0 8px;display:flex;justify-content:space-between;gap:8px}
+.pane h2 small{font-weight:400;color:var(--muted);font-size:13px}
+.sq{position:relative;aspect-ratio:1}
+.sq canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;border-radius:8px}
+.cap{font-size:13px;color:var(--muted);margin:8px 0 0}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted);margin-top:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(15em,1fr));gap:12px;margin-top:16px}
+.ctl{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px}
+.ctl label,.ctl .lab{font-size:13px;color:var(--muted);display:block;margin-bottom:6px}
+.seg{display:flex;flex-wrap:wrap;gap:4px}
+.seg button,.btn{font:inherit;font-size:14px;padding:8px 12px;min-height:40px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.seg button:disabled{opacity:.35;cursor:not-allowed}
+.btn:hover,.seg button:hover:not(:disabled){border-color:var(--ink)}
+.btn.go{background:var(--orange);border-color:var(--orange);color:#fff;font-weight:600}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input[type=range]{width:100%;accent-color:var(--orange);height:32px}
+.val{font-variant-numeric:tabular-nums;font-weight:600;color:var(--ink)}
+.race{margin-top:16px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th{text-align:left;font-weight:500;color:var(--muted);font-size:13px;padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td.bar{width:38%;min-width:120px}
+.b{height:10px;border-radius:5px;background:var(--orange);min-width:2px}
+tr.best td{font-weight:600}
+.note{font-size:13px;color:var(--muted);margin-top:14px}
+.busy{opacity:.6}
+.tabs{display:flex;gap:4px;margin-top:16px;border-bottom:1px solid var(--line)}
+.tabs a{font-size:15px;font-weight:600;color:var(--muted);text-decoration:none;padding:10px 14px;border-bottom:3px solid transparent;margin-bottom:-1px}
+.tabs a[aria-current=page]{color:var(--ink);border-bottom-color:var(--orange)}
+.fleetfig{position:relative;width:100%}
+.fleetfig canvas{display:block;width:100%;height:auto;border-radius:8px;cursor:pointer}
+@media(max-width:760px){.stage{grid-template-columns:minmax(0,1fr)}header{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+
+<div class="wrap">
+<header>
+  <div>
+    <h1>Lazy arm planner</h1>
+    <p class="sub">The real lazystar Rust engine, compiled to WebAssembly: one search core driving a robot arm in joint space, a fleet of AGVs in space and time, and a drone swarm in 3D.</p>
+  </div>
+  <div class="row" id="arm-actions"><button class="btn go" id="race">Race all planners</button><button class="btn" id="replay">Replay</button></div>
+</header>
+
+<nav class="tabs"><a href="#arm" id="tab-arm">Robot arm</a><a href="#fleet" id="tab-fleet">AGV fleet</a><a href="#drones" id="tab-drones">Drone swarm</a></nav>
+
+<section id="view-arm">
+<p class="sub">Drag the tips of the blue (start) and orange (goal) arms, drag obstacles, and watch what the planner explores in joint space.</p>
+
+<div class="read" id="read">
+  <div class="st" id="r-status"><b>Loading…</b><span>result</span></div>
+  <div><b id="r-cost">–</b><span>path length (joint steps)</span></div>
+  <div><b id="r-exp">–</b><span>expansions</span></div>
+  <div><b id="r-chk">–</b><span>collision checks</span></div>
+  <div><b id="r-push">–</b><span>queue pushes / expansion</span></div>
+  <div><b id="r-turns">–</b><span>joint switches</span></div>
+  <div><b id="r-sub">–</b><span>sub-arm states</span></div>
+  <div><b id="r-ms">–</b><span>planning time</span></div>
+</div>
+
+<div class="stage">
+  <section class="pane">
+    <h2>Workcell <small id="ws-hint">drag tips · drag discs · double-click adds or removes · scroll resizes</small></h2>
+    <div class="sq"><canvas id="ws" aria-label="Robot arm workcell: drag the arm tips and obstacles"></canvas></div>
+    <div class="legend"><span><i style="background:var(--blue)"></i>start pose</span><span><i style="background:var(--orange)"></i>goal pose and planned motion</span><span><i style="background:var(--muted)"></i>obstacles</span></div>
+  </section>
+  <section class="pane">
+    <h2>Joint-space map <small id="cs-dims">base joint → · second joint ↑</small></h2>
+    <div class="sq"><canvas id="cs" aria-label="Configuration space map of expansions and collision checks"></canvas></div>
+    <div class="legend"><span><i style="background:var(--free);outline:1px solid var(--line)"></i>free</span><span><i style="background:var(--blocked)"></i>collides</span><span><i style="background:var(--orange)"></i>expanded</span><span><i style="background:var(--bad)"></i>rejected by a check</span></div>
+    <p class="cap" id="cs-cap">Each cell is one pair of angles for the first two joints; with more links, expansions are projected onto them.</p>
+  </section>
+</div>
+
+<div class="controls">
+  <div class="ctl"><span class="lab">Scene</span><div class="seg" id="scene"></div></div>
+  <div class="ctl"><span class="lab">Links</span><div class="seg" id="links"></div></div>
+  <div class="ctl"><span class="lab">Collision checks</span><div class="seg" id="policy"></div></div>
+  <div class="ctl"><span class="lab">Heuristic</span><div class="seg" id="heur"></div></div>
+  <div class="ctl"><label for="w">Weighted A*: w = <span class="val" id="wv">1.0</span> <span id="wnote">(optimal)</span></label><input type="range" id="w" min="1" max="5" step="0.25" value="1"></div>
+  <div class="ctl"><label for="tp">Joint-switch penalty: <span class="val" id="tpv">off</span></label><input type="range" id="tp" min="0" max="40" step="5" value="0"></div>
+  <div class="ctl"><span class="lab">Motion</span><div class="seg" id="smooth"></div></div>
+  <div class="ctl"><span class="lab">Poses</span><div class="row"><button class="btn" id="rand">Random interesting pair</button><button class="btn" id="swap">Swap</button></div></div>
+</div>
+
+<section class="race" id="race-box" hidden>
+  <div class="pane">
+    <h2>Race on this scene <small id="race-note"></small></h2>
+    <div class="scroll"><table><thead><tr><th>Planner</th><th>Result</th><th>Length</th><th>Expansions</th><th class="bar"></th><th>Checks</th><th>Time</th></tr></thead><tbody id="race-rows"></tbody></table></div>
+  </div>
+</section>
+
+<p class="note">How to read it. <b>Lazy</b> checks collisions only for states the search actually expands; <b>eager</b> checks every neighbour it generates. The <b>sub-arm heuristic</b> solves the problem exactly for the first K links (ignoring the rest) and uses that as a lower bound, so it steers around obstacles and can prove a query impossible before searching. <b>w &gt; 1</b> trades optimality for speed: the path is at most w× longer than the best. Try the trapped-base scene to see a proof of impossibility in zero expansions. The <b>joint-switch penalty</b> makes every change of moving joint or direction cost extra, so the planner prefers long smooth sweeps (still optimal for the new cost). <b>Shortcut</b> smoothing then replaces staircases with straight multi-joint motions, each proven collision-free, played back with smooth acceleration. Search budget: 300k expansions (150k for 4–5 links).</p>
+</section>
+
+<section id="view-fleet" hidden>
+<p class="sub">Every robot gets a new random target the moment it arrives. Each replans in space <i>and</i> time around everyone else's reserved future, so robots wait, yield and detour instead of colliding. Click a robot to follow it.</p>
+<div class="read">
+  <div><b id="f-tick">–</b><span>ticks</span></div>
+  <div><b id="f-del">–</b><span>deliveries</span></div>
+  <div><b id="f-thr">–</b><span>deliveries / 100 ticks</span></div>
+  <div><b id="f-rep">–</b><span>replans</span></div>
+  <div><b id="f-wait">–</b><span>plans not found (robot waits)</span></div>
+  <div class="st ok"><b id="f-col">–</b><span>collisions (checked every tick)</span></div>
+  <div><b id="f-turn">–</b><span>turns / delivery</span></div>
+  <div><b id="f-ms">–</b><span>planning time / tick</span></div>
+</div>
+<div class="pane" style="margin-top:16px">
+  <h2>Warehouse floor <small id="f-sel">reserved future fades with time</small></h2>
+  <div class="fleetfig"><canvas id="fc" aria-label="Warehouse floor with planning robots"></canvas></div>
+  <div class="legend"><span><i style="background:var(--blocked)"></i>shelving</span><span><i style="background:var(--orange)"></i>robot and its reserved path</span><span><i style="background:var(--free);outline:1px solid var(--line)"></i>target ring</span></div>
+</div>
+<div class="controls">
+  <div class="ctl"><span class="lab">Floor</span><div class="seg" id="fmap"></div></div>
+  <div class="ctl"><label for="fn">Robots: <span class="val" id="fnv">24</span></label><input type="range" id="fn" min="4" max="80" step="1" value="24"></div>
+  <div class="ctl"><span class="lab">Turning</span><div class="seg" id="fturn"></div></div>
+  <div class="ctl"><label for="fs">Speed: <span class="val" id="fsv">8</span> ticks/s</label><input type="range" id="fs" min="1" max="30" step="1" value="8"></div>
+  <div class="ctl"><span class="lab">Simulation</span><div class="row"><button class="btn" id="fplay">Pause</button><button class="btn" id="fstep">Step</button><button class="btn" id="freset">New floor</button></div></div>
+</div>
+<p class="note" id="fleet-note">How it works. Robots plan one at a time in (cell, time) space with A*. Each search treats every other robot's remaining plan as a reservation: a cell taken at a given tick, a swap that would collide head-on, or a parking spot once a robot arrives. A robot that finds no plan within the horizon waits a tick and tries again, which is always safe because everyone planned around it standing still. The collision counter is an independent check of every pair of robots on every tick. <b>Smooth turns</b> charges extra for each change of heading, as a real AGV pays time to rotate.</p>
+</section>
+
+<section id="view-drones" hidden>
+<p class="sub">Pick a formation and the swarm flies there from wherever it is, planned in (voxel, time) space so no two drones ever come within one voxel of each other. Drag the view to orbit.</p>
+<div class="read">
+  <div class="st ok"><b id="d-status">–</b><span>formation</span></div>
+  <div><b id="d-n">–</b><span>drones</span></div>
+  <div><b id="d-make">–</b><span>flight time (ticks)</span></div>
+  <div><b id="d-soc">–</b><span>total drone-ticks</span></div>
+  <div><b id="d-rep">–</b><span>priority repairs</span></div>
+  <div><b id="d-exp">–</b><span>expansions</span></div>
+  <div class="st ok"><b id="d-col">–</b><span>separation violations</span></div>
+  <div><b id="d-ms">–</b><span>planning time</span></div>
+</div>
+<div class="pane" style="margin-top:16px">
+  <h2>Airspace <small>drag to orbit · drones stay ≥ 2 voxels apart</small></h2>
+  <div class="fleetfig"><canvas id="dc" aria-label="3D airspace with a drone swarm"></canvas></div>
+  <div class="legend"><span><i style="background:var(--blocked)"></i>towers</span><span><i style="background:var(--orange)"></i>drone and its planned flight</span><span><i style="background:var(--muted)"></i>shadow and altitude line</span></div>
+</div>
+<div class="controls">
+  <div class="ctl" style="grid-column:span 2"><span class="lab">Fly to</span><div class="seg" id="dshape"></div></div>
+  <div class="ctl"><label for="dn">Drones: <span class="val" id="dnv">24</span></label><input type="range" id="dn" min="8" max="64" step="1" value="24"></div>
+  <div class="ctl"><span class="lab">Airspace</span><div class="seg" id="dcity"></div></div>
+  <div class="ctl"><label for="dsp">Speed: <span class="val" id="dspv">7</span> ticks/s</label><input type="range" id="dsp" min="2" max="20" step="1" value="7"></div>
+  <div class="ctl"><span class="lab">View</span><div class="seg" id="dview"></div></div>
+</div>
+<p class="note">How it works. The airspace is a 24 × 24 × 12 voxel grid; each drone moves to any of its 26 neighbours or hovers each tick. Every drone is matched to a formation slot (nearest pairs first), then drones plan one at a time with A* in (voxel, time) space around the reserved flights of those planned before them, each reservation inflated by one voxel so drones never come closer than two. Drones still waiting their turn are treated as parked where they hover, so early flights cannot box them in. If a drone cannot plan, the order is repaired: whoever is blocking its target goes first, otherwise the stuck drone does. The separation counter re-checks every pair of drones at every tick, independently of the planner.</p>
+</section>
+</div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const RES = 72, STEP = 2 * Math.PI / RES, RAD = 0.06, FOLD = 15;
+const LEN = { 2: [1.3, 1.1], 3: [1.0, 0.8, 0.6], 4: [0.8, 0.7, 0.5, 0.4], 5: [0.7, 0.6, 0.5, 0.35, 0.25] };
+const WORK = { circles: [[1.2, 1.0, 0.3], [-1.0, -1.1, 0.25], [1.6, -0.2, 0.2]], walls: [[-0.2, 1.6, -1.6, 0.6, 0.05], [0.6, -1.0, 1.8, -0.6, 0.05]] };
+const SCENES = {
+  'Workcell': () => ({ d: 3, start: [27, 57, 31], goal: [68, 4, 67], circles: WORK.circles.map(c => [...c]), walls: WORK.walls.map(w => [...w]) }),
+  'Gate': () => ({ d: 3, start: [36, 36, 36], goal: [0, 36, 36], circles: [], walls: [[1.4, 2.6, 1.4, 0.3, 0.04], [1.4, -0.3, 1.4, -2.6, 0.04]] }),
+  'Trapped base': () => ({ d: 3, start: [0, 36, 36], goal: [36, 36, 36], circles: [[0, 0.5, 0.03], [0, -0.5, 0.03]], walls: [] }),
+  'Clutter': () => { let s = 7; const r = () => (s = s * 16807 % 2147483647) / 2147483647; const c = []; for (let i = 0; i < 22; i++) { const a = r() * 6.283, d = 1.25 + r() * 1.1; c.push([d * Math.cos(a), d * Math.sin(a), 0.05 + r() * 0.07]); } return { d: 4, start: null, goal: null, circles: c, walls: [] }; },
+};
+const S = { scene: 'Workcell', d: 3, lazy: true, k: 2, w: 1, turn: 0, shortcut: true, start: [], goal: [], circles: [], walls: [], out: null, grid: null, t0: 0, ms: 0, drag: null, hover: -1 };
+let E = null;
+
+function req(o = {}) {
+  const d = S.d;
+  return [d, RES, RAD, FOLD, (o.lazy ?? S.lazy) ? 1 : 0, o.w ?? S.w, o.k ?? S.k, o.events ?? 150000, d > 3 ? 150000 : 300000, ...LEN[d], ...S.start, ...S.goal, S.circles.length, ...S.circles.flat(), S.walls.length, ...S.walls.flat(), o.turn ?? S.turn, (o.shortcut ?? S.shortcut) ? 1 : 0];
+}
+function call(fn, r, arg) {
+  const ip = E.input_ptr(); new Float64Array(E.memory.buffer, ip, r.length).set(r);
+  const rc = arg === undefined ? E[fn]() : E[fn](arg);
+  if (rc !== 0) throw new Error(fn + ' failed (' + rc + ')');
+  const op = E.output_ptr(), ol = E.output_len();
+  return new Float64Array(E.memory.buffer, op, ol).slice();
+}
+const STATUS = ['Path found', 'No path exists', 'Start collides', 'Budget ran out', 'Timed out', 'Goal collides'];
+function parse(out) {
+  const d = S.d, n = out[9], ne = out[10], ns = out[13], H = 14;
+  const rows = (off, k) => { const r = []; for (let i = 0; i < k; i++) r.push(Array.from(out.subarray(off + i * d, off + (i + 1) * d))); return r; };
+  const path = rows(H, n), smooth = rows(H + n * d + ne * 3, ns);
+  const o = { status: out[0], cost: out[1], exp: out[2], push: out[3], pops: out[4], stale: out[5], vchk: out[6], echk: out[7], sub: out[8], turns: out[12], path, smooth, events: out.subarray(H + n * d, H + n * d + ne * 3) };
+  o.motion = motion(o);
+  return o;
+}
+// Playback: straight segments (raw unit steps, or certified shortcut
+// segments) with ease-in/ease-out on each, so velocity is zero at corners.
+const wrapD = (a, b) => { let d = b - a; if (d > RES / 2) d -= RES; if (d < -RES / 2) d += RES; return d; };
+function motion(o) {
+  const pts = o.smooth.length > 1 ? o.smooth : o.path;
+  if (pts.length < 2) return null;
+  const dur = []; let total = 0;
+  for (let i = 1; i < pts.length; i++) { const m = Math.max(...pts[i].map((v, j) => Math.abs(wrapD(pts[i - 1][j], v)))); const t = 70 + 38 * m; dur.push(t); total += t; }
+  const k = Math.min(1, 6500 / total);
+  return { pts, dur: dur.map(t => t * k), total: total * k, eased: o.smooth.length > 1 };
+}
+function poseAt(m, ms) {
+  let i = 0, t = Math.max(0, ms);
+  while (i < m.dur.length - 1 && t > m.dur[i]) { t -= m.dur[i]; i++; }
+  let u = Math.min(1, t / m.dur[i]); if (m.eased) u = u * u * (3 - 2 * u);
+  return lerpCfg(m.pts[i], m.pts[i + 1], u);
+}
+
+// ---------- kinematics (same convention as the Rust crate) ----------
+function fk(cfg, L = LEN[S.d]) {
+  const p = [[0, 0]]; let acc = 0, x = 0, y = 0;
+  for (let i = 0; i < cfg.length; i++) { acc += cfg[i]; const th = acc * STEP - i * Math.PI; x += L[i] * Math.cos(th); y += L[i] * Math.sin(th); p.push([x, y]); }
+  return p;
+}
+function ik(cfg, target) {
+  const f = cfg.slice(), n = f.length;
+  for (let it = 0; it < 24; it++) for (let i = n - 1; i >= 0; i--) {
+    const p = fk(f), j = p[i], t = p[n];
+    let da = Math.atan2(target[1] - j[1], target[0] - j[0]) - Math.atan2(t[1] - j[1], t[0] - j[0]);
+    da = Math.atan2(Math.sin(da), Math.cos(da));
+    f[i] += da / STEP;
+  }
+  return f.map(v => ((Math.round(v) % RES) + RES) % RES);
+}
+
+// ---------- planning ----------
+function plan() {
+  if (!E) return;
+  const t = performance.now();
+  S.out = parse(call('solve', req()));
+  S.ms = performance.now() - t;
+  S.grid = call('cspace', req());
+  S.t0 = performance.now();
+  readouts();
+}
+const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n));
+function readouts() {
+  const o = S.out, st = $('r-status');
+  st.querySelector('b').textContent = STATUS[o.status] || '\u2013';
+  st.className = 'st' + (o.status === 0 ? ' ok' : '');
+  $('r-cost').textContent = o.status === 0 ? String(o.path.length - 1) : '\u2013';
+  $('r-turns').textContent = o.status === 0 ? String(o.turns) + (o.smooth.length > 1 ? ' \u2192 ' + (o.smooth.length - 2) : '') : '\u2013';
+  $('r-exp').textContent = fmt(o.exp);
+  $('r-chk').textContent = fmt(o.vchk + o.echk);
+  $('r-push').textContent = o.exp ? (o.push / o.exp).toFixed(1) : '–';
+  $('r-sub').textContent = S.k ? fmt(o.sub) : 'off';
+  $('r-ms').textContent = S.ms < 10 ? S.ms.toFixed(1) + ' ms' : Math.round(S.ms) + ' ms';
+}
+
+// ---------- drawing ----------
+const ws = $('ws'), cs = $('cs');
+// Canvas needs resolved colours: custom properties hold light-dark(...)
+// text, so resolve each one through a hidden element's computed colour.
+const probe = document.createElement('i'); probe.hidden = true; document.body.appendChild(probe);
+const C = {};
+function resolveColors() { for (const n of ['--ink', '--panel', '--line', '--muted', '--orange', '--blue', '--free', '--blocked', '--bad']) { probe.style.color = `var(${n})`; C[n] = getComputedStyle(probe).color; } }
+const css = n => C[n];
+function sizeCanvas(c) { const r = c.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1); if (c.width !== Math.round(r.width * dpr)) { c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); } return [c.width, c.height, dpr]; }
+function view() { const [W, H] = [ws.width, ws.height], R = LEN[S.d].reduce((a, b) => a + b) + 0.35, sc = Math.min(W, H) / (2 * R); return { sc, cx: W / 2, cy: H / 2, R }; }
+const toPx = (v, p) => [v.cx + p[0] * v.sc, v.cy - p[1] * v.sc];
+const toW = (v, x, y) => [(x - v.cx) / v.sc, (v.cy - y) / v.sc];
+function lerpCfg(a, b, t) { return a.map((x, i) => { let d = b[i] - x; if (d > RES / 2) d -= RES; if (d < -RES / 2) d += RES; return x + d * t; }); }
+
+function drawArm(g, v, cfg, color, alpha, width) {
+  const p = fk(cfg).map(q => toPx(v, q));
+  g.globalAlpha = alpha; g.strokeStyle = color; g.lineCap = 'round'; g.lineJoin = 'round'; g.lineWidth = width;
+  g.beginPath(); p.forEach((q, i) => i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1])); g.stroke();
+  g.fillStyle = css('--panel'); p.slice(0, -1).forEach(q => { g.beginPath(); g.arc(q[0], q[1], width * 0.32, 0, 7); g.fill(); });
+  g.globalAlpha = 1; return p;
+}
+function drawWS(now) {
+  const [W, H, dpr] = sizeCanvas(ws), g = ws.getContext('2d'), v = view();
+  g.clearRect(0, 0, W, H);
+  g.strokeStyle = css('--line'); g.lineWidth = dpr; g.setLineDash([4 * dpr, 6 * dpr]);
+  g.beginPath(); g.arc(v.cx, v.cy, (v.R - 0.35) * v.sc, 0, 7); g.stroke(); g.setLineDash([]);
+  const ob = css('--muted');
+  for (const w of S.walls) { const a = toPx(v, w), b = toPx(v, [w[2], w[3]]); g.strokeStyle = ob; g.lineCap = 'round'; g.lineWidth = Math.max(3 * dpr, 2 * w[4] * v.sc); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+  S.circles.forEach((c, i) => { const p = toPx(v, c); g.fillStyle = ob; g.globalAlpha = i === S.hover ? 0.85 : 0.6; g.beginPath(); g.arc(p[0], p[1], Math.max(3 * dpr, c[2] * v.sc), 0, 7); g.fill(); g.globalAlpha = 1; });
+  g.fillStyle = css('--ink'); g.beginPath(); g.arc(v.cx, v.cy, 6 * dpr, 0, 7); g.fill();
+  const lw = Math.max(4 * dpr, 2 * RAD * v.sc), o = S.out;
+  const sv = S.valid || [1, 1];
+  const ps = drawArm(g, v, S.start, sv[0] ? css('--blue') : css('--bad'), 0.45, lw);
+  const pg = drawArm(g, v, S.goal, sv[1] ? css('--orange') : css('--bad'), 0.45, lw);
+  for (const [p, col] of [[ps, css('--blue')], [pg, css('--orange')]]) { const t = p[p.length - 1]; g.strokeStyle = col; g.lineWidth = 2.5 * dpr; g.beginPath(); g.arc(t[0], t[1], 11 * dpr, 0, 7); g.stroke(); }
+  if (o && o.status === 0 && o.motion) {
+    const m = o.motion, reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    g.strokeStyle = css('--orange'); g.lineWidth = 1.5 * dpr; g.globalAlpha = 0.8; g.beginPath();
+    for (let i = 0; i + 1 < m.pts.length; i++) for (let k = 0; k <= 10; k++) { const q = toPx(v, fk(lerpCfg(m.pts[i], m.pts[i + 1], k / 10))[S.d]); i || k ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]); }
+    g.stroke(); g.globalAlpha = 1;
+    drawArm(g, v, poseAt(m, reduce ? m.total : now - S.t0 - 600), css('--ink'), 1, lw);
+  }
+}
+function drawCS(now) {
+  const [W, H, dpr] = sizeCanvas(cs), g = cs.getContext('2d');
+  g.clearRect(0, 0, W, H);
+  const c = Math.min(W, H) / RES, free = css('--free'), blk = css('--blocked');
+  if (S.grid) for (let j = 0; j < RES; j++) for (let i = 0; i < RES; i++) { g.fillStyle = S.grid[j * RES + i] ? free : blk; g.fillRect(i * c, (RES - 1 - j) * c, c + 0.5, c + 0.5); }
+  const o = S.out; if (!o) return;
+  const ev = o.events, ne = ev.length / 3, reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const shown = reduce ? ne : Math.min(ne, Math.floor(ne * Math.min(1, (now - S.t0) / 1400)));
+  const heat = new Uint16Array(RES * RES), bad = new Uint8Array(RES * RES);
+  for (let e = 0; e < shown; e++) { const k = ev[3 * e], idx = ev[3 * e + 2] * RES + ev[3 * e + 1]; if (k === 0) heat[idx]++; else if (k >= 2) bad[idx] = 1; }
+  const orange = css('--orange'), badc = css('--bad');
+  for (let idx = 0; idx < RES * RES; idx++) {
+    const x = (idx % RES) * c, y = (RES - 1 - Math.floor(idx / RES)) * c;
+    if (heat[idx]) { g.globalAlpha = Math.min(1, 0.3 + 0.17 * Math.log2(heat[idx])); g.fillStyle = orange; g.fillRect(x, y, c + 0.5, c + 0.5); }
+    else if (bad[idx]) { g.globalAlpha = 0.85; g.fillStyle = badc; g.fillRect(x + c * 0.3, y + c * 0.3, c * 0.4, c * 0.4); }
+  }
+  g.globalAlpha = 1;
+  if (o.status === 0 && shown === ne) {
+    const line = (pts, width, col) => {
+      g.strokeStyle = col; g.lineWidth = width; g.beginPath(); let prev = null;
+      for (const p of pts) { const x = (p[0] + 0.5) * c, y = (RES - 0.5 - p[1]) * c; if (prev && (Math.abs(wrapD(prev[0], p[0])) !== Math.abs(p[0] - prev[0]) || Math.abs(wrapD(prev[1], p[1])) !== Math.abs(p[1] - prev[1]))) g.moveTo(x, y); else if (prev) g.lineTo(x, y); else g.moveTo(x, y); prev = p; }
+      g.stroke();
+    };
+    line(o.path, 1.5 * dpr, css('--ink'));
+    if (o.smooth.length > 1) line(o.smooth, 3 * dpr, css('--blue'));
+  }
+  for (const [p, col] of [[S.start, css('--blue')], [S.goal, css('--orange')]]) { g.strokeStyle = col; g.lineWidth = 3 * dpr; g.beginPath(); g.arc((p[0] + 0.5) * c, (RES - 0.5 - p[1]) * c, 7 * dpr, 0, 7); g.stroke(); }
+}
+function frame(now) {
+  resolveColors();
+  if (!$('view-arm').hidden) { drawWS(now); drawCS(now); }
+  if (!$('view-fleet').hidden) fleetFrame(now);
+  if (!$('view-drones').hidden) droneFrame(now);
+  requestAnimationFrame(frame);
+}
+
+// ---------- AGV fleet ----------
+const fc = $('fc');
+const MAPS = [[36, 22, 'Warehouse'], [32, 20, 'Open floor'], [32, 21, 'Corridors']];
+const PAL = ['#ff4f00', '#1f5fbf', '#0f9d76', '#b4258a', '#c68a00', '#5b4bd6', '#d2453d', '#2a8fbd'];
+const F = { inited: false, map: 0, n: 24, turn: 0, speed: 8, playing: true, seed: 1, w: 0, h: 0, blocked: null, prev: null, cur: null, tickT: 0, sel: -1, ms: 0 };
+function fleetState(out) {
+  const st = { tick: out[0], del: out[1], rep: out[2], fail: out[3], exp: out[4], col: out[5], turns: out[6], agents: [] };
+  let i = 8;
+  for (let a = 0; a < out[7]; a++) { const k = out[i + 3]; st.agents.push({ pos: out[i], tgt: out[i + 1], del: out[i + 2], plan: Array.from(out.subarray(i + 4, i + 4 + k)) }); i += 4 + k; }
+  return st;
+}
+function fleetInit() {
+  const [w, h] = MAPS[F.map];
+  const g = call('fleet_init', [w, h, F.map, F.n, 0, F.turn, F.seed]);
+  F.w = g[0]; F.h = g[1]; F.blocked = g.slice(2);
+  F.cur = fleetState(call('fleet_step', [], 0)); F.prev = F.cur; F.tickT = performance.now(); F.inited = true; F.sel = -1; F.ms = 0;
+  fleetReadouts(); fleetControls();
+}
+function fleetTick() {
+  const t = performance.now();
+  F.prev = F.cur; F.cur = fleetState(call('fleet_step', [], 1));
+  F.ms = F.ms ? 0.9 * F.ms + 0.1 * (performance.now() - t) : performance.now() - t;
+  F.tickT = performance.now(); fleetReadouts();
+}
+function fleetReadouts() {
+  const c = F.cur;
+  $('f-tick').textContent = fmt(c.tick); $('f-del').textContent = fmt(c.del);
+  $('f-thr').textContent = c.tick ? (100 * c.del / c.tick).toFixed(1) : '\u2013';
+  $('f-rep').textContent = fmt(c.rep); $('f-wait').textContent = fmt(c.fail);
+  $('f-col').textContent = String(c.col); $('f-col').parentElement.className = 'st' + (c.col ? '' : ' ok');
+  $('f-turn').textContent = c.del ? (c.turns / c.del).toFixed(1) : '\u2013';
+  $('f-ms').textContent = F.ms < 10 ? F.ms.toFixed(2) + ' ms' : Math.round(F.ms) + ' ms';
+  const a = F.sel >= 0 && c.agents[F.sel];
+  $('f-sel').textContent = a ? `robot ${F.sel + 1} \u00b7 ${a.del} deliveries \u00b7 reserved ${a.plan.length - 1} ticks ahead` : 'reserved future fades with time';
+}
+function fleetFrame(now) {
+  if (!F.inited) return;
+  if (F.playing && now - F.tickT >= 1000 / F.speed) fleetTick();
+  const r = fc.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
+  const W = Math.round(r.width * dpr), H = Math.round(r.width * dpr * F.h / F.w);
+  if (fc.width !== W || fc.height !== H) { fc.width = W; fc.height = H; }
+  const g = fc.getContext('2d'), c = W / F.w;
+  g.fillStyle = css('--free'); g.fillRect(0, 0, W, H);
+  g.fillStyle = css('--blocked');
+  for (let i = 0; i < F.w * F.h; i++) if (F.blocked[i]) g.fillRect((i % F.w) * c + 1, Math.floor(i / F.w) * c + 1, c - 2, c - 2);
+  const xy = cell => [(cell % F.w + 0.5) * c, (Math.floor(cell / F.w) + 0.5) * c];
+  let u = Math.min(1, (now - F.tickT) / (1000 / F.speed)); u = u * u * (3 - 2 * u);
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches; if (reduce) u = 1;
+  F.cur.agents.forEach((a, i) => {
+    const col = PAL[i % PAL.length], sel = i === F.sel, p0 = xy(F.prev.agents[i]?.pos ?? a.pos), p1 = xy(a.pos);
+    const x = p0[0] + (p1[0] - p0[0]) * u, y = p0[1] + (p1[1] - p0[1]) * u;
+    // Reserved future: the space-time tube projected onto the floor, fading with time.
+    g.lineCap = 'round'; g.lineJoin = 'round'; g.strokeStyle = col; g.lineWidth = (sel ? 4 : 2.2) * dpr;
+    let prev = [x, y];
+    a.plan.slice(1).forEach((cell, k) => { const q = xy(cell); g.globalAlpha = (sel ? 0.9 : 0.55) * (1 - k / (a.plan.length + 2)); g.beginPath(); g.moveTo(prev[0], prev[1]); g.lineTo(q[0], q[1]); g.stroke(); prev = q; });
+    g.globalAlpha = 1;
+    const t = xy(a.tgt); g.strokeStyle = col; g.lineWidth = 2 * dpr; g.beginPath(); g.arc(t[0], t[1], c * 0.28, 0, 7); g.stroke();
+    const waiting = a.plan.length > 1 && a.plan[1] === a.pos;
+    g.fillStyle = col; g.beginPath(); g.arc(x, y, c * (sel ? 0.42 : 0.36), 0, 7); g.fill();
+    if (waiting) { g.strokeStyle = css('--ink'); g.lineWidth = 1.5 * dpr; g.beginPath(); g.arc(x, y, c * 0.5, 0, 7); g.stroke(); }
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+    if (dx || dy) { const L = Math.hypot(dx, dy); g.fillStyle = css('--panel'); g.beginPath(); g.arc(x + dx / L * c * 0.18, y + dy / L * c * 0.18, c * 0.09, 0, 7); g.fill(); }
+  });
+}
+function fleetControls() {
+  seg('fmap', MAPS.map((m, i) => [i, m[2]]), F.map, v => { F.map = +v; fleetInit(); });
+  seg('fturn', [[0, 'Free turning'], [15, 'Smooth turns']], F.turn, v => { F.turn = +v; fleetInit(); });
+  $('fplay').textContent = F.playing ? 'Pause' : 'Play';
+}
+$('fn').oninput = e => { $('fnv').textContent = e.target.value; };
+$('fn').onchange = e => { F.n = +e.target.value; fleetInit(); };
+$('fs').oninput = e => { F.speed = +e.target.value; $('fsv').textContent = e.target.value; };
+$('fplay').onclick = () => { F.playing = !F.playing; fleetControls(); };
+$('fstep').onclick = () => { F.playing = false; fleetControls(); fleetTick(); };
+$('freset').onclick = () => { F.seed++; fleetInit(); };
+fc.addEventListener('click', e => {
+  const r = fc.getBoundingClientRect(), cx = (e.clientX - r.left) / r.width * F.w, cy = (e.clientY - r.top) / r.height * F.h;
+  let best = -1, bd = 1.2;
+  F.cur.agents.forEach((a, i) => { const d = Math.hypot(a.pos % F.w + 0.5 - cx, Math.floor(a.pos / F.w) + 0.5 - cy); if (d < bd) { bd = d; best = i; } });
+  F.sel = best === F.sel ? -1 : best; fleetReadouts();
+});
+// ---------- Drone swarm (3D) ----------
+const dc = $('dc');
+const SHAPES = [[1, 'Ring'], [2, 'Sphere'], [3, 'Helix'], [4, 'Wall'], [5, 'Scatter'], [0, 'Land']];
+const D3 = { inited: false, n: 24, city: 1, seed: 1, nx: 0, ny: 0, nz: 0, boxes: [], pos: [], paths: null, t0: 0, speed: 7, yaw: -0.65, pitch: 0.5, drag: null, auto: true, shape: 'On the pad' };
+const vox = c => [c % D3.nx, Math.floor(c / D3.nx) % D3.ny, Math.floor(c / (D3.nx * D3.ny))];
+function droneInit() {
+  const o = call('swarm_init', [24, 24, 12, D3.n, D3.seed, D3.city]);
+  [D3.nx, D3.ny, D3.nz] = [o[0], o[1], o[2]];
+  const nb = o[3]; D3.boxes = []; for (let i = 0; i < nb; i++) D3.boxes.push(Array.from(o.subarray(4 + 6 * i, 10 + 6 * i)));
+  const n = o[4 + 6 * nb]; D3.pos = Array.from(o.subarray(5 + 6 * nb, 5 + 6 * nb + n));
+  D3.paths = null; D3.inited = true; D3.shape = 'On the pad';
+  droneReadouts({ ok: true, make: 0, soc: 0, rep: 0, exp: 0, col: 0, ms: 0 }); droneControls();
+}
+function droneFly(shape, label) {
+  const t = performance.now(), o = call('swarm_fly', [], shape), ms = performance.now() - t;
+  if (o[0] !== 0) { D3.shape = 'Could not plan'; droneReadouts({ ok: false, make: 0, soc: 0, rep: o[1], exp: o[4], col: 0, ms }); return; }
+  const n = o[6], paths = []; let i = 7;
+  for (let a = 0; a < n; a++) { const len = o[i]; paths.push(Array.from(o.subarray(i + 1, i + 1 + len))); i += 1 + len; }
+  D3.paths = paths; D3.pos = paths.map(p => p[p.length - 1]); D3.t0 = performance.now(); D3.shape = label;
+  droneReadouts({ ok: true, make: o[2], soc: o[3], rep: o[1], exp: o[4], col: o[5], ms });
+}
+function droneReadouts(r) {
+  $('d-status').textContent = D3.shape; $('d-status').parentElement.className = 'st' + (r.ok ? ' ok' : '');
+  $('d-n').textContent = String(D3.pos.length); $('d-make').textContent = r.make ? String(r.make) : '\u2013';
+  $('d-soc').textContent = r.soc ? fmt(r.soc) : '\u2013'; $('d-rep').textContent = String(r.rep);
+  $('d-exp').textContent = r.exp ? fmt(r.exp) : '\u2013'; $('d-col').textContent = String(r.col); $('d-col').parentElement.className = 'st' + (r.col ? '' : ' ok');
+  $('d-ms').textContent = r.ms ? (r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms)) + ' ms' : '\u2013';
+}
+function droneControls() {
+  seg('dshape', SHAPES.map(([v, l]) => [v, l]), -1, v => droneFly(+v, SHAPES.find(x => x[0] === +v)[1]));
+  seg('dcity', [[1, 'City towers'], [0, 'Open sky']], D3.city, v => { D3.city = +v; droneInit(); });
+  seg('dview', [[1, 'Auto-rotate'], [0, 'Still']], D3.auto ? 1 : 0, v => { D3.auto = v === '1'; droneControls(); });
+}
+$('dn').oninput = e => { $('dnv').textContent = e.target.value; };
+$('dn').onchange = e => { D3.n = +e.target.value; droneInit(); };
+$('dsp').oninput = e => { D3.speed = +e.target.value; $('dspv').textContent = e.target.value; };
+dc.addEventListener('pointerdown', e => { D3.drag = [e.clientX, e.clientY, D3.yaw, D3.pitch]; dc.setPointerCapture(e.pointerId); });
+dc.addEventListener('pointermove', e => { if (!D3.drag) return; D3.yaw = D3.drag[2] - (e.clientX - D3.drag[0]) * 0.008; D3.pitch = Math.max(0.08, Math.min(1.45, D3.drag[3] + (e.clientY - D3.drag[1]) * 0.006)); });
+const dEnd = () => { D3.drag = null; }; dc.addEventListener('pointerup', dEnd); dc.addEventListener('pointercancel', dEnd);
+function droneFrame(now) {
+  if (!D3.inited) return;
+  const r = dc.getBoundingClientRect(), dpr = Math.min(2, devicePixelRatio || 1);
+  const W = Math.round(r.width * dpr), H = Math.round(r.width * dpr * 0.62);
+  if (dc.width !== W || dc.height !== H) { dc.width = W; dc.height = H; }
+  const g = dc.getContext('2d'), reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (D3.auto && !D3.drag && !reduce) D3.yaw += 0.0012;
+  g.fillStyle = css('--free'); g.fillRect(0, 0, W, H);
+  const cx = (D3.nx - 1) / 2, cy = (D3.ny - 1) / 2, zs = 1.0, sc = Math.min(W, H * 1.55) / (D3.nx * 1.25), F = 60;
+  const cyw = Math.cos(D3.yaw), syw = Math.sin(D3.yaw), cp = Math.cos(D3.pitch), sp = Math.sin(D3.pitch);
+  const P = (x, y, z) => { x -= cx; y -= cy; z = z * zs - D3.nz * 0.35; const X = x * cyw - y * syw, Y = x * syw + y * cyw, depth = Y * cp - z * sp, up = z * cp + Y * sp, f = F / (F + depth); return [W / 2 + X * sc * f, H * 0.56 - up * sc * f, depth, f]; };
+  // Floor grid.
+  g.strokeStyle = css('--line'); g.lineWidth = dpr;
+  for (let i = -0.5; i <= D3.nx - 0.5; i += 4) { const a = P(i, -0.5, -0.5), b = P(i, D3.ny - 0.5, -0.5); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+  for (let j = -0.5; j <= D3.ny - 0.5; j += 4) { const a = P(-0.5, j, -0.5), b = P(D3.nx - 0.5, j, -0.5); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); }
+  // Drone positions at this moment.
+  const tick = D3.paths && !reduce ? (now - D3.t0) / (1000 / D3.speed) : 1e9;
+  const at = (path) => { const i = Math.min(path.length - 1, Math.floor(Math.max(0, tick))), j = Math.min(path.length - 1, i + 1), u = Math.min(1, Math.max(0, tick - i)); const a = vox(path[i]), b = vox(path[j]); return [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u]; };
+  const drones = D3.paths ? D3.paths.map(at) : D3.pos.map(vox);
+  // Shadows and altitude lines.
+  drones.forEach(d => { const s0 = P(d[0], d[1], -0.5), s1 = P(d[0], d[1], d[2]); g.fillStyle = css('--blocked'); g.globalAlpha = 0.55; g.beginPath(); g.ellipse(s0[0], s0[1], 0.32 * sc * s0[3], 0.16 * sc * s0[3], 0, 0, 7); g.fill(); g.strokeStyle = css('--muted'); g.globalAlpha = 0.25; g.beginPath(); g.moveTo(s0[0], s0[1]); g.lineTo(s1[0], s1[1]); g.stroke(); g.globalAlpha = 1; });
+  // Painter's order over towers and drones.
+  const items = [];
+  for (const b of D3.boxes) { const [x0, y0, z0, x1, y1, z1] = [b[0] - 0.5, b[1] - 0.5, b[2] - 0.5, b[3] + 0.5, b[4] + 0.5, b[5] + 0.5]; items.push({ depth: P((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2)[2] + 2, box: [x0, y0, z0, x1, y1, z1] }); }
+  drones.forEach((d, i) => items.push({ depth: P(d[0], d[1], d[2])[2], drone: i, d }));
+  items.sort((a, b) => b.depth - a.depth);
+  const blk = css('--blocked'), ink = css('--ink');
+  for (const it of items) {
+    if (it.box) {
+      const [x0, y0, z0, x1, y1, z1] = it.box, V = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]].map(v => P(...v));
+      const faces = [[4, 5, 6, 7, 1.0], [0, 1, 5, 4, 0.8], [1, 2, 6, 5, 0.7], [2, 3, 7, 6, 0.8], [3, 0, 4, 7, 0.7]];
+      faces.map(f => ({ f, dep: f.slice(0, 4).reduce((s, k) => s + V[k][2], 0) / 4 })).sort((a, b) => b.dep - a.dep).forEach(({ f }) => {
+        g.beginPath(); f.slice(0, 4).forEach((k, q) => q ? g.lineTo(V[k][0], V[k][1]) : g.moveTo(V[k][0], V[k][1])); g.closePath();
+        g.fillStyle = blk; g.globalAlpha = 0.55 + 0.4 * f[4]; g.fill(); g.globalAlpha = 0.35; g.strokeStyle = ink; g.lineWidth = dpr * 0.8; g.stroke(); g.globalAlpha = 1;
+      });
+    } else {
+      const i = it.drone, col = PAL[i % PAL.length], q = P(...it.d);
+      if (D3.paths) { const path = D3.paths[i], k = Math.max(0, Math.floor(tick)); if (k < path.length - 1) { g.strokeStyle = col; g.globalAlpha = 0.4; g.lineWidth = 1.5 * dpr; g.beginPath(); g.moveTo(q[0], q[1]); for (let m = k + 1; m < path.length; m++) { const v = P(...vox(path[m])); g.lineTo(v[0], v[1]); } g.stroke(); g.globalAlpha = 1; } }
+      const rad = 0.42 * sc * q[3];
+      g.fillStyle = col; g.beginPath(); g.arc(q[0], q[1], rad, 0, 7); g.fill();
+      g.fillStyle = css('--panel'); g.globalAlpha = 0.7; g.beginPath(); g.arc(q[0] - rad * 0.3, q[1] - rad * 0.3, rad * 0.3, 0, 7); g.fill(); g.globalAlpha = 1;
+    }
+  }
+}
+function route() {
+  const h = location.hash, fleet = h === '#fleet', drones = h === '#drones', arm = !fleet && !drones;
+  $('view-arm').hidden = !arm; $('view-fleet').hidden = !fleet; $('view-drones').hidden = !drones; $('arm-actions').hidden = !arm;
+  $('tab-arm').setAttribute('aria-current', arm ? 'page' : 'false'); $('tab-fleet').setAttribute('aria-current', fleet ? 'page' : 'false'); $('tab-drones').setAttribute('aria-current', drones ? 'page' : 'false');
+  if (fleet && E && !F.inited) fleetInit();
+  if (drones && E && !D3.inited) { droneInit(); droneFly(1, 'Ring'); }
+}
+window.addEventListener('hashchange', route);
+
+// ---------- interaction ----------
+function validate() { S.valid = Array.from(call('validate', req())).slice(0, 2); }
+let pending = 0;
+function replanSoon(force) { cancelAnimationFrame(pending); if (force || S.ms < 45) pending = requestAnimationFrame(() => { validate(); plan(); }); else validate(); }
+function hit(x, y) {
+  const v = view(), dpr = ws.width / ws.getBoundingClientRect().width, px = x * dpr, py = y * dpr;
+  for (const which of ['start', 'goal']) { const t = toPx(v, fk(S[which])[S.d]); if (Math.hypot(px - t[0], py - t[1]) < 20 * dpr) return { which }; }
+  for (let i = S.circles.length - 1; i >= 0; i--) { const c = S.circles[i], p = toPx(v, c); if (Math.hypot(px - p[0], py - p[1]) < Math.max(14 * dpr, c[2] * v.sc)) return { circle: i }; }
+  return null;
+}
+function local(e) { const r = ws.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+ws.addEventListener('pointerdown', e => { const [x, y] = local(e); S.drag = hit(x, y); if (S.drag) ws.setPointerCapture(e.pointerId); });
+ws.addEventListener('pointermove', e => {
+  const [x, y] = local(e), v = view(), dpr = ws.width / ws.getBoundingClientRect().width, w = toW(v, x * dpr, y * dpr);
+  if (!S.drag) { const h = hit(x, y); S.hover = h && h.circle !== undefined ? h.circle : -1; ws.style.cursor = h ? 'grab' : 'default'; return; }
+  if (S.drag.which) S[S.drag.which] = ik(S[S.drag.which], w);
+  else { S.circles[S.drag.circle][0] = w[0]; S.circles[S.drag.circle][1] = w[1]; }
+  replanSoon(false);
+});
+const end = () => { if (S.drag) { S.drag = null; replanSoon(true); } };
+ws.addEventListener('pointerup', end); ws.addEventListener('pointercancel', end);
+ws.addEventListener('dblclick', e => {
+  const [x, y] = local(e), h = hit(x, y);
+  if (h && h.circle !== undefined) S.circles.splice(h.circle, 1);
+  else if (!h) { const v = view(), dpr = ws.width / ws.getBoundingClientRect().width; S.circles.push([...toW(v, x * dpr, y * dpr), 0.15]); }
+  replanSoon(true);
+});
+ws.addEventListener('wheel', e => { if (S.hover < 0) return; e.preventDefault(); const c = S.circles[S.hover]; c[2] = Math.min(0.8, Math.max(0.02, c[2] * (e.deltaY < 0 ? 1.1 : 0.9))); replanSoon(false); }, { passive: false });
+
+function seg(id, items, current, onPick) {
+  const el = $(id);
+  el.innerHTML = items.map(([v, label, dis]) => `<button type="button" data-v="${v}" aria-pressed="${String(v) === String(current)}" ${dis ? 'disabled' : ''}>${label}</button>`).join('');
+  el.onclick = e => { const b = e.target.closest('button'); if (b && !b.disabled) onPick(b.dataset.v); };
+}
+function controls() {
+  seg('scene', Object.keys(SCENES).map(s => [s, s]), S.scene, v => loadScene(v));
+  seg('links', [2, 3, 4, 5].map(n => [n, n]), S.d, v => { S.d = +v; S.k = Math.min(S.k, S.d - 1); randomPair(); controls(); });
+  seg('policy', [[1, 'Lazy'], [0, 'Eager']], S.lazy ? 1 : 0, v => { S.lazy = v === '1'; controls(); replanSoon(true); });
+  seg('heur', [[0, 'Manhattan'], [1, 'Sub-arm K=1', S.d < 2], [2, 'K=2', S.d < 3], [3, 'K=3', S.d < 4]], S.k, v => { S.k = +v; controls(); replanSoon(true); });
+  seg('smooth', [[0, 'Raw steps'], [1, 'Shortcut']], S.shortcut ? 1 : 0, v => { S.shortcut = v === '1'; controls(); replanSoon(true); });
+}
+function loadScene(name) {
+  const sc = SCENES[name](); S.scene = name; S.d = sc.d; S.circles = sc.circles; S.walls = sc.walls; S.k = Math.min(S.k || 2, S.d - 1);
+  if (sc.start) { S.start = sc.start; S.goal = sc.goal; validate(); plan(); } else randomPair();
+  controls(); $('race-box').hidden = true;
+}
+function randomPair() {
+  let best = null; const t = performance.now();
+  for (let s = 1 + Math.floor(Math.random() * 1e5), tries = 0; tries < 20 && performance.now() - t < 900; s += 2, tries++) {
+    const a = call('random_valid', req(), s), b = call('random_valid', req(), s + 7919);
+    if (a.length !== S.d || b.length !== S.d) continue;
+    S.start = Array.from(a); S.goal = Array.from(b);
+    const o = parse(call('solve', req({ events: 0, lazy: true, k: Math.min(2, S.d - 1), w: 2 })));
+    if (o.status === 0 && (!best || o.path.length > best.len)) best = { len: o.path.length, start: S.start, goal: S.goal };
+  }
+  if (best) { S.start = best.start; S.goal = best.goal; }
+  validate(); plan();
+}
+
+$('w').oninput = e => { S.w = +e.target.value; $('wv').textContent = S.w.toFixed(2).replace(/0$/, ''); $('wnote').textContent = S.w === 1 ? '(optimal)' : `(\u2264 ${S.w}\u00d7 optimal)`; replanSoon(true); };
+$('tp').oninput = e => { S.turn = +e.target.value; $('tpv').textContent = S.turn ? S.turn / 10 + ' steps' : 'off'; replanSoon(true); };
+$('rand').onclick = () => randomPair();
+$('swap').onclick = () => { [S.start, S.goal] = [S.goal, S.start]; validate(); plan(); };
+$('replay').onclick = () => { S.t0 = performance.now(); };
+$('race').onclick = () => {
+  const d = S.d, box = $('race-box'), rows = $('race-rows'); box.hidden = false;
+  const combos = [['Eager, Manhattan', { lazy: false, k: 0, w: 1 }], ['Lazy, Manhattan', { lazy: true, k: 0, w: 1 }]];
+  for (let k = 1; k <= Math.min(3, d - 1); k++) combos.push([`Lazy, sub-arm K=${k}`, { lazy: true, k, w: 1 }]);
+  combos.push(['Lazy, w = 2', { lazy: true, k: 0, w: 2 }], [`Lazy, w = 2, sub-arm K=${Math.min(2, d - 1)}`, { lazy: true, k: Math.min(2, d - 1), w: 2 }]);
+  const res = []; rows.innerHTML = ''; $('race-note').textContent = 'running…';
+  const step = i => {
+    if (i === combos.length) {
+      const optimal = res.filter(r => r.o.w === 1 && r.status === 0).map(r => r.cost), opt = optimal.length ? Math.min(...optimal) : null;
+      const maxE = Math.max(1, ...res.map(r => r.exp)), fastest = Math.min(...res.filter(r => r.status <= 1).map(r => r.ms));
+      rows.innerHTML = res.map(r => `<tr class="${r.ms === fastest ? 'best' : ''}"><td>${r.name}</td><td>${STATUS[r.status]}</td><td>${r.status === 0 ? r.len + (opt && r.cost > opt ? ` (${(r.cost / opt).toFixed(2)}\u00d7)` : '') : '\u2013'}</td><td>${fmt(r.exp)}</td><td class="bar"><div class="b" style="width:${(100 * Math.log1p(r.exp) / Math.log1p(maxE)).toFixed(1)}%"></div></td><td>${fmt(r.chk)}</td><td>${r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms)} ms</td></tr>`).join('');
+      $('race-note').textContent = 'bold = fastest · bars on a log scale'; return;
+    }
+    const [name, o] = combos[i], t = performance.now(), out = parse(call('solve', req({ ...o, events: 0 })));
+    res.push({ name, o, status: out.status, cost: out.cost, len: out.path.length - 1, exp: out.exp, chk: out.vchk + out.echk, ms: performance.now() - t });
+    rows.insertAdjacentHTML('beforeend', `<tr><td>${name}</td><td colspan="6">${STATUS[out.status]} · ${fmt(out.exp)} expansions</td></tr>`);
+    setTimeout(() => step(i + 1), 16);
+  };
+  setTimeout(() => step(0), 16);
+};
+
+(async () => {
+  try {
+    const r = await fetch('lazystar.wasm'); const buf = await r.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(buf, {});
+    E = instance.exports;
+    loadScene('Workcell');
+    route();
+    requestAnimationFrame(frame);
+  } catch (err) {
+    $('r-status').querySelector('b').textContent = 'Engine failed to load';
+    $('r-status').querySelector('span').textContent = String(err.message || err);
+  }
+})();
+}
+</script>
