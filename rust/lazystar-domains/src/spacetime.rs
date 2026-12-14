@@ -75,6 +75,19 @@ impl ReservationTable {
         Some(self.latest.get(&cell).map_or(0, |&t| t + 1))
     }
 
+    /// Forbid occupying `cell` at time `t` (e.g. a CBS vertex constraint).
+    pub fn reserve_vertex(&mut self, cell: u32, t: u32) {
+        self.vertex.insert((cell, t));
+        let e = self.latest.entry(cell).or_insert(0);
+        *e = (*e).max(t);
+    }
+
+    /// Forbid moving `from → to` between `t` and `t + 1` (e.g. a CBS edge
+    /// constraint). Stored as the opposite move, which `edge_free` checks.
+    pub fn forbid_move(&mut self, from: u32, to: u32, t: u32) {
+        self.edge.insert((to, from, t));
+    }
+
     /// Reserve a path given as one cell per tick starting at `t = 0`,
     /// inflated by `radius` (agents stay ≥ `radius + 1` cells apart).
     /// With `park`, the final cell stays occupied forever.

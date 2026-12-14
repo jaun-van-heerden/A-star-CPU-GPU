@@ -28,3 +28,11 @@ dependencies = [
  "lazystar",
  "lazystar-domains",
 ]
+
+[[package]]
+name = "spike-mapf"
+version = "0.1.0"
+dependencies = [
+ "lazystar",
+ "lazystar-domains",
+]

@@ -1,0 +1,11 @@
+[package]
+name = "spike-mapf"
+description = "SPIKE: benchmark lazystar's prioritised planning against PIBT, LaCAM and CBS on identical instances."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+lazystar = { path = "../lazystar" }
+lazystar-domains = { path = "../lazystar-domains" }
