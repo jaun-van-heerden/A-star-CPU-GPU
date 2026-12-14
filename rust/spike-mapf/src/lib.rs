@@ -596,7 +596,7 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
         // --- neighbourhood ---
         let t_sel = Instant::now();
         let mut nbh: Vec<usize> = Vec::with_capacity(k);
-        if iter % 2 == 0 {
+        if iter.is_multiple_of(2) {
             // Most-delayed agent (sampled) plus agents that touch its path.
             let mut worst = rng.below(n as u64) as usize;
             for _ in 0..32 {
