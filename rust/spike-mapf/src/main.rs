@@ -13,12 +13,15 @@ fn main() {
     let args: Vec<u64> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
     let limit = Duration::from_secs(*args.first().unwrap_or(&5));
     let seeds = *args.get(1).unwrap_or(&3);
-    let solvers: [(&str, Solver); 5] = [
+    let solvers: [(&str, Solver); 7] = [
         ("PP (ours)", |i, d| solve_pp(i, false, d)),
         ("PP + start parking (ours)", |i, d| solve_pp(i, true, d)),
         ("PIBT", solve_pibt),
         ("LaCAM", solve_lacam),
         ("CBS", solve_cbs),
+        // Anytime: runs to its budget, so its time column is the budget.
+        ("LaCAM + LNS, 0.1 s (ours)", |i, d| solve_lacam_lns(i, d.min(Instant::now() + Duration::from_millis(100)))),
+        ("LaCAM + LNS, 1 s (ours)", |i, d| solve_lacam_lns(i, d.min(Instant::now() + Duration::from_secs(1)))),
     ];
     println!("# MAPF spike benchmark\n");
     println!("<!-- cargo run --release -p spike-mapf -- {} {seeds} -->", limit.as_secs());
@@ -32,7 +35,7 @@ fn main() {
         println!("\n## {map_name}\n");
         println!("| agents | solver | solved | median time | SoC / LB | makespan |");
         println!("|---:|---|---:|---:|---:|---:|");
-        let mut dead = [false; 5];
+        let mut dead = [false; 7];
         for &n in &counts {
             for (k, (name, solve)) in solvers.iter().enumerate() {
                 if dead[k] {

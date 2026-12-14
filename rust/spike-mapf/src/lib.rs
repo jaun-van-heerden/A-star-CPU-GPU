@@ -19,7 +19,7 @@
 use lazystar::{Config, Cost, FxHashMap, Searcher, INFINITE};
 use lazystar_domains::grid2d::{Connectivity, Grid2D};
 use lazystar_domains::mapf::{find_conflicts, plan_prioritized, Agent, MapfConfig};
-use lazystar_domains::spacetime::{ReservationTable, SpaceTimeProblem, StState};
+use lazystar_domains::spacetime::{DynamicReservations, ReservationTable, SpaceTimeProblem, StState};
 use lazystar_domains::spatial::{distance_field, SpatialGraph};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -555,6 +555,109 @@ pub fn solve_cbs(inst: &Instance, deadline: Instant) -> Option<Paths> {
     None
 }
 
+/// Arrival time: ticks until the agent reaches its goal for good.
+fn arrival(p: &[u32], goal: u32) -> usize {
+    p.iter().rposition(|&c| c != goal).map_or(0, |i| i + 1)
+}
+
+/// **LaCAM + LNS (ours)**: LaCAM for a fast complete first solution, then
+/// Large Neighbourhood Search (Li et al. 2021) with lazystar's space-time A*
+/// as the repair operator, until `deadline`.
+///
+/// Each iteration removes a neighbourhood of `k` agents (alternating: the
+/// most-delayed agent plus agents crossing its path, or a random group),
+/// replans them one by one in random order against everyone else's
+/// reservations, and keeps the result only if the sum of costs drops.
+/// Otherwise the old paths are restored exactly. Every intermediate state
+/// is a valid solution.
+pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
+    let n = inst.starts.len();
+    let mut paths = solve_lacam(inst, deadline)?;
+    // Trim each path at its final arrival (the agent then parks).
+    for (i, p) in paths.iter_mut().enumerate() {
+        p.truncate(arrival(p, inst.goals[i]) + 1);
+    }
+    let dist: Vec<Vec<Cost>> = distance_tables(inst);
+    let lb: Vec<usize> = (0..n).map(|i| (dist[i][inst.starts[i] as usize] / 10) as usize).collect();
+    let mut rt = DynamicReservations::new();
+    for p in &paths {
+        rt.add_path(&inst.g, p, 0, true);
+    }
+    let horizon = 4 * (inst.g.width() + inst.g.height());
+    let mut searcher = Searcher::new();
+    let mut rng = Rng(4242);
+    let k = n.clamp(1, 8);
+    let mut iter = 0u64;
+    while Instant::now() < deadline && n > 1 {
+        iter += 1;
+        // --- neighbourhood ---
+        let mut nbh: Vec<usize> = Vec::with_capacity(k);
+        if iter % 2 == 0 {
+            // Most-delayed agent (sampled) plus agents that touch its path.
+            let mut worst = rng.below(n as u64) as usize;
+            for _ in 0..32 {
+                let a = rng.below(n as u64) as usize;
+                if paths[a].len() - 1 - lb[a] > paths[worst].len() - 1 - lb[worst] {
+                    worst = a;
+                }
+            }
+            nbh.push(worst);
+            let cells: lazystar::FxHashSet<u32> = paths[worst].iter().copied().collect();
+            let off = rng.below(n as u64) as usize;
+            for j in (0..n).map(|x| (x + off) % n) {
+                if nbh.len() == k {
+                    break;
+                }
+                if j != worst && paths[j].iter().any(|c| cells.contains(c)) {
+                    nbh.push(j);
+                }
+            }
+        }
+        while nbh.len() < k {
+            let a = rng.below(n as u64) as usize;
+            if !nbh.contains(&a) {
+                nbh.push(a);
+            }
+        }
+        for i in (1..nbh.len()).rev() {
+            nbh.swap(i, rng.below(i as u64 + 1) as usize);
+        }
+        // --- repair ---
+        let old: Vec<Vec<u32>> = nbh.iter().map(|&a| paths[a].clone()).collect();
+        let old_cost: usize = old.iter().map(|p| p.len() - 1).sum();
+        for p in &old {
+            rt.remove_path(&inst.g, p, 0, true);
+        }
+        let mut new: Vec<Vec<u32>> = Vec::with_capacity(k);
+        let mut ok = true;
+        for &a in &nbh {
+            let prob = SpaceTimeProblem::with_distance_field(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
+            let sol = searcher.solve(&prob, StState { cell: inst.starts[a], t: 0 }, &Config::default().with_max_expansions(200_000));
+            if !sol.found() {
+                ok = false;
+                break;
+            }
+            let p: Vec<u32> = sol.path.iter().map(|s| s.cell).collect();
+            rt.add_path(&inst.g, &p, 0, true);
+            new.push(p);
+        }
+        let new_cost: usize = new.iter().map(|p| p.len() - 1).sum();
+        if ok && new_cost < old_cost {
+            for (j, &a) in nbh.iter().enumerate() {
+                paths[a] = std::mem::take(&mut new[j]);
+            }
+        } else {
+            for p in &new {
+                rt.remove_path(&inst.g, p, 0, true);
+            }
+            for p in &old {
+                rt.add_path(&inst.g, p, 0, true);
+            }
+        }
+    }
+    Some(paths)
+}
+
 /// Silence an unused-import lint for `INFINITE` (kept for readers: the
 /// distance tables use it for unreachable cells).
 pub const UNREACHABLE: Cost = INFINITE;
@@ -578,6 +681,7 @@ mod tests {
                     ("pibt", solve_pibt(&inst, dl())),
                     ("lacam", solve_lacam(&inst, dl())),
                     ("cbs", solve_cbs(&inst, dl())),
+                    ("lacam+lns", solve_lacam_lns(&inst, Instant::now() + Duration::from_millis(300))),
                 ] {
                     if let Some(p) = sol {
                         let (soc, _) = verify(&inst, &p).unwrap_or_else(|e| panic!("{name} on {map_name}/{seed}: {e}"));
@@ -593,6 +697,28 @@ mod tests {
                 if let Some(&(_, cbs)) = socs.iter().find(|(n, _)| *n == "cbs") {
                     assert!(socs.iter().all(|&(_, s)| s >= cbs), "{map_name}/{seed}: {socs:?}");
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lns {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn lns_is_valid_and_never_worse_than_lacam() {
+        for (map_name, n) in [("random-32-32-20", 100), ("warehouse-64-40", 300), ("empty-32-32", 200)] {
+            for seed in 0..2 {
+                let inst = instance(map_name, n, seed);
+                let far = Instant::now() + Duration::from_secs(10);
+                let base = solve_lacam(&inst, far).expect("lacam");
+                let (base_soc, _) = verify(&inst, &base).unwrap();
+                let lns = solve_lacam_lns(&inst, Instant::now() + Duration::from_millis(500)).expect("lns");
+                let (soc, _) = verify(&inst, &lns).unwrap_or_else(|e| panic!("{map_name}/{seed}: {e}"));
+                assert!(soc <= base_soc, "{map_name}/{seed}: LNS {soc} worse than LaCAM {base_soc}");
+                assert!(soc >= soc_lower_bound(&inst));
             }
         }
     }

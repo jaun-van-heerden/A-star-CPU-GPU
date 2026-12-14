@@ -201,3 +201,54 @@ fn spacetime_heuristic_is_admissible() {
         rt.reserve_path(&g, &path, 0, true);
     }
 }
+
+#[test]
+fn dynamic_reservations_match_static_and_remove_exactly() {
+    use lazystar_domains::spacetime::{DynamicReservations, Reservations};
+    let g = Grid2D::new(10, 10, Connectivity::Four);
+    let mut seed = 5u64;
+    let mut r = |n: u32| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n as u64) as u32
+    };
+    // Random walks as paths (overlaps allowed: counts must handle them).
+    let paths: Vec<Vec<u32>> = (0..12)
+        .map(|_| {
+            let mut c = r(100);
+            (0..r(15) + 1)
+                .map(|_| {
+                    let mut nb = vec![c];
+                    g.for_each_neighbor(c, |m, _| nb.push(m));
+                    c = nb[r(nb.len() as u32) as usize];
+                    c
+                })
+                .collect()
+        })
+        .collect();
+    let check = |a: &ReservationTable, b: &DynamicReservations| {
+        for cell in 0..100 {
+            assert_eq!(Reservations::free_after(a, cell), b.free_after(cell), "free_after {cell}");
+            for t in 0..20 {
+                assert_eq!(Reservations::vertex_free(a, cell, t), b.vertex_free(cell, t));
+                for to in [cell.saturating_sub(1), cell + 1, cell.saturating_sub(10), cell + 10] {
+                    assert_eq!(Reservations::edge_free(a, cell, to, t), b.edge_free(cell, to, t));
+                }
+            }
+        }
+    };
+    let (mut stat, mut dynr) = (ReservationTable::new(), DynamicReservations::new());
+    for (i, p) in paths.iter().enumerate() {
+        stat.reserve_path(&g, p, i as u32 % 2, i % 3 == 0);
+        dynr.add_path(&g, p, i as u32 % 2, i % 3 == 0);
+    }
+    check(&stat, &dynr);
+    // Remove the second half; must equal a static table of the first half.
+    for (i, p) in paths.iter().enumerate().skip(6) {
+        dynr.remove_path(&g, p, i as u32 % 2, i % 3 == 0);
+    }
+    let mut half = ReservationTable::new();
+    for (i, p) in paths.iter().enumerate().take(6) {
+        half.reserve_path(&g, p, i as u32 % 2, i % 3 == 0);
+    }
+    check(&half, &dynr);
+}
