@@ -588,9 +588,13 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
     let mut rng = Rng(4242);
     let k = n.clamp(1, 8);
     let mut iter = 0u64;
+    let mut stats = (0u64, 0u64, 0u64); // (iterations, accepted, failed repairs)
+    let (mut t_select, mut t_repair, mut exp) = (0f64, 0f64, 0u64);
     while Instant::now() < deadline && n > 1 {
         iter += 1;
+        stats.0 += 1;
         // --- neighbourhood ---
+        let t_sel = Instant::now();
         let mut nbh: Vec<usize> = Vec::with_capacity(k);
         if iter % 2 == 0 {
             // Most-delayed agent (sampled) plus agents that touch its path.
@@ -622,7 +626,9 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
         for i in (1..nbh.len()).rev() {
             nbh.swap(i, rng.below(i as u64 + 1) as usize);
         }
+        t_select += t_sel.elapsed().as_secs_f64();
         // --- repair ---
+        let t_rep = Instant::now();
         let old: Vec<Vec<u32>> = nbh.iter().map(|&a| paths[a].clone()).collect();
         let old_cost: usize = old.iter().map(|p| p.len() - 1).sum();
         for p in &old {
@@ -633,8 +639,10 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
         for &a in &nbh {
             let prob = SpaceTimeProblem::with_distance_field(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
             let sol = searcher.solve(&prob, StState { cell: inst.starts[a], t: 0 }, &Config::default().with_max_expansions(200_000));
+            exp += sol.stats.expansions;
             if !sol.found() {
                 ok = false;
+                stats.2 += 1;
                 break;
             }
             let p: Vec<u32> = sol.path.iter().map(|s| s.cell).collect();
@@ -642,7 +650,9 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
             new.push(p);
         }
         let new_cost: usize = new.iter().map(|p| p.len() - 1).sum();
+        t_repair += t_rep.elapsed().as_secs_f64();
         if ok && new_cost < old_cost {
+            stats.1 += 1;
             for (j, &a) in nbh.iter().enumerate() {
                 paths[a] = std::mem::take(&mut new[j]);
             }
@@ -654,6 +664,9 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
                 rt.add_path(&inst.g, p, 0, true);
             }
         }
+    }
+    if std::env::var("LNS_DEBUG").is_ok() {
+        eprintln!("LNS n={n}: {} iterations, {} accepted, {} failed | select {:.0} ms, repair {:.0} ms, {:.0} expansions per agent repair", stats.0, stats.1, stats.2, t_select * 1e3, t_repair * 1e3, exp as f64 / (stats.0 * k as u64).max(1) as f64);
     }
     Some(paths)
 }
@@ -738,6 +751,23 @@ mod regression {
             if let Some(p) = solve_lacam(&inst, Instant::now() + Duration::from_secs(5)) {
                 verify(&inst, &p).unwrap_or_else(|e| panic!("n={n} seed={seed}: {e}"));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lns_debug {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    #[ignore]
+    fn lns_rates() {
+        for (m, n) in [("warehouse-64-40", 100), ("warehouse-64-40", 200), ("warehouse-64-40", 400), ("warehouse-64-40", 800)] {
+            let inst = instance(m, n, 0);
+            let t = Instant::now();
+            let p = solve_lacam_lns(&inst, Instant::now() + Duration::from_secs(1)).unwrap();
+            let paths_len: usize = p.iter().map(Vec::len).sum();
+            eprintln!("   ...{m} n={n}: {:?}, mean path length {:.0}", t.elapsed(), paths_len as f64 / n as f64);
         }
     }
 }
