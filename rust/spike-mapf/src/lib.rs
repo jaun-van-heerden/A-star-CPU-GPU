@@ -237,9 +237,34 @@ impl<'a> Pibt<'a> {
             }
         }
         if ok {
+            // A constrained move into an occupied cell pushes the occupant
+            // (priority inheritance from the constrained agent).
+            for i in 0..from.len() {
+                if to[i] != NONE {
+                    let j = self.occ_now[to[i] as usize];
+                    if j != NONE && j as usize != i && to[j as usize] == NONE {
+                        self.pibt(j as usize, Some(i), from, to);
+                    }
+                }
+            }
             for &i in order {
                 if to[i] == NONE {
                     self.pibt(i, None, from, to);
+                }
+            }
+            // Reject the successor if any constrained move was left blocked
+            // (an occupant that could not move away), or anything else is
+            // inconsistent: vertex conflicts and swaps.
+            let mut taken = FxHashMap::default();
+            for (i, &v) in to.iter().enumerate() {
+                if taken.insert(v, i).is_some() {
+                    ok = false;
+                }
+            }
+            for i in 0..from.len() {
+                let k = self.occ_now[to[i] as usize];
+                if k != NONE && k as usize != i && to[k as usize] == from[i] && from[i] != to[i] {
+                    ok = false;
                 }
             }
         }
@@ -568,6 +593,24 @@ mod tests {
                 if let Some(&(_, cbs)) = socs.iter().find(|(n, _)| *n == "cbs") {
                     assert!(socs.iter().all(|&(_, s)| s >= cbs), "{map_name}/{seed}: {socs:?}");
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn lacam_constrained_moves_never_collide() {
+        // The spike benchmark's verifier caught vertex conflicts here: a
+        // constrained move into an occupied cell whose occupant then stayed.
+        for (n, seed) in [(150, 0), (150, 1), (150, 2), (200, 0), (200, 1), (200, 2)] {
+            let inst = instance("random-32-32-20", n, seed);
+            if let Some(p) = solve_lacam(&inst, Instant::now() + Duration::from_secs(5)) {
+                verify(&inst, &p).unwrap_or_else(|e| panic!("n={n} seed={seed}: {e}"));
             }
         }
     }
