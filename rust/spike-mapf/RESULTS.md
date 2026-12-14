@@ -18,8 +18,8 @@ Reproduce with `cargo run --release -p spike-mapf -- 5 3`.
 | | Largest size solved (3/3) | Time at that size | SoC / LB (1.00 = nobody delayed) | Guarantee |
 |---|---|---|---|---|
 | **CBS** | 10 agents (25 on the warehouse) | ≈1–7 ms | **1.00** (optimal) | optimal |
-| **PP (ours)** | 100 (random), 100–200 (empty), 200 (warehouse) | 5–26 ms | **1.01–1.27** | none |
-| **PP + start parking (ours)** | 10 | <1 ms | 1.01–1.12 | none |
+| **PP (ours)** | 100 on the empty map (2/3 at 200); 100 on random (but only 2/3 at 50); 200 on the warehouse | 3–25 ms | **1.01–1.27** | none |
+| **PP + start parking (ours)** | 25 on the empty map, 10 on the warehouse; never 3/3 on random | ≈1 ms | 1.01–1.12 | none |
 | **PIBT** | 400 (empty), 800 (warehouse); unreliable on random from 25 | 13–63 ms | 1.05–3.65 | none |
 | **LaCAM** | **every row**: 400 (empty), 200 (random), 800 (warehouse) | 8–60 ms | 1.05–3.65 | complete |
 
