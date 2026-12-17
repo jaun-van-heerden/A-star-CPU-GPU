@@ -38,6 +38,17 @@ pub trait Reservations {
     /// Time after which `cell` is never reserved again (`None`: parked on
     /// forever).
     fn free_after(&self, cell: u32) -> Option<u32>;
+
+    /// Time from which `cell` is occupied forever (someone parked), if any.
+    fn parked_from(&self, cell: u32) -> Option<u32>;
+
+    /// Push, in increasing order, every time `t ≤ horizon` at which `cell` is
+    /// reserved (vertex reservations; parking reported separately). The
+    /// default scans with [`vertex_free`](Self::vertex_free).
+    fn reserved_times(&self, cell: u32, horizon: u32, out: &mut Vec<u32>) {
+        let stop = self.parked_from(cell).unwrap_or(u32::MAX).min(horizon.saturating_add(1));
+        out.extend((0..stop).filter(|&t| !self.vertex_free(cell, t)));
+    }
 }
 
 impl Reservations for ReservationTable {
@@ -52,6 +63,10 @@ impl Reservations for ReservationTable {
     #[inline]
     fn free_after(&self, cell: u32) -> Option<u32> {
         ReservationTable::free_after(self, cell)
+    }
+    #[inline]
+    fn parked_from(&self, cell: u32) -> Option<u32> {
+        self.parked.get(&cell).copied()
     }
 }
 
@@ -154,6 +169,15 @@ impl Reservations for DynamicReservations {
             return None;
         }
         Some(self.times.get(&cell).and_then(|m| m.keys().next_back()).map_or(0, |&t| t + 1))
+    }
+    fn parked_from(&self, cell: u32) -> Option<u32> {
+        self.parked.get(&cell).and_then(|m| m.keys().next()).copied()
+    }
+    /// Exact per-cell index (no scan).
+    fn reserved_times(&self, cell: u32, horizon: u32, out: &mut Vec<u32>) {
+        if let Some(m) = self.times.get(&cell) {
+            out.extend(m.range(..=horizon).map(|(&t, _)| t));
+        }
     }
 }
 

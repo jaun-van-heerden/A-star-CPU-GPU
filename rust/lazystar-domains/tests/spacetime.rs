@@ -252,3 +252,89 @@ fn dynamic_reservations_match_static_and_remove_exactly() {
     }
     check(&half, &dynr);
 }
+
+#[test]
+fn sipp_matches_tick_based_search_exactly() {
+    use lazystar_domains::sipp::SippProblem;
+    use lazystar_domains::spacetime::{DynamicReservations, Reservations};
+    let mut seed = 77u64;
+    let mut r = |n: u32| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % n as u64) as u32
+    };
+    let (mut checked, mut exp_tick, mut exp_sipp) = (0, 0u64, 0u64);
+    for case in 0..120 {
+        let (w, h) = (12 + r(10), 10 + r(8));
+        let mut g = Grid2D::new(w, h, Connectivity::Four);
+        for _ in 0..(w * h / 6) {
+            g.set_blocked(r(w), r(h), true);
+        }
+        let free: Vec<u32> = (0..w * h).filter(|&c| g.is_free(c)).collect();
+        // A crowd of other agents' random walks, some parked at their ends.
+        let mut res = DynamicReservations::new();
+        let mut stat = ReservationTable::new();
+        for k in 0..(8 + r(20)) {
+            let mut c = free[r(free.len() as u32) as usize];
+            let walk: Vec<u32> = (0..(5 + r(30)))
+                .map(|_| {
+                    let mut nb = vec![c];
+                    g.for_each_neighbor(c, |m, _| nb.push(m));
+                    c = nb[r(nb.len() as u32) as usize];
+                    c
+                })
+                .collect();
+            let park = k % 4 == 0;
+            res.add_path(&g, &walk, 0, park);
+            stat.reserve_path(&g, &walk, 0, park);
+        }
+        let (start, goal) = (free[r(free.len() as u32) as usize], free[r(free.len() as u32) as usize]);
+        let horizon = 4 * (w + h);
+        let dist = distance_field(&g, goal);
+        // Tick-based reference.
+        let tick = SpaceTimeProblem::with_distance_field(&g, &res, goal, horizon, dist.clone());
+        let a = Searcher::new().solve(&tick, StState { cell: start, t: 0 }, &Config::default());
+        // SIPP over both reservation tables.
+        for which in 0..2 {
+            let (sol, cells) = if which == 0 {
+                let p = SippProblem::new(&g, &res, goal, horizon, dist.clone());
+                let Some(s0) = p.start(start) else {
+                    assert_ne!(a.status, lazystar::Status::Found, "case {case}: SIPP says start unsafe");
+                    continue;
+                };
+                let sol = Searcher::new().solve(&p, s0, &Config::default());
+                let cells = p.cells_per_tick(&sol.path);
+                (sol, cells)
+            } else {
+                let p = SippProblem::new(&g, &stat, goal, horizon, dist.clone());
+                let Some(s0) = p.start(start) else { continue };
+                let sol = Searcher::new().solve(&p, s0, &Config::default());
+                let cells = p.cells_per_tick(&sol.path);
+                (sol, cells)
+            };
+            assert_eq!(sol.found(), a.found(), "case {case}: status tick {:?} sipp {:?}", a.status, sol.status);
+            if !a.found() {
+                continue;
+            }
+            assert_eq!(sol.cost, a.cost, "case {case}: SIPP must be exactly as optimal");
+            // The expanded path respects every reservation and parks safely.
+            assert_eq!((cells[0], *cells.last().unwrap()), (start, goal));
+            assert_eq!((cells.len() - 1) as u32 * 10, sol.cost);
+            for (t, w) in cells.windows(2).enumerate() {
+                assert!(res.vertex_free(w[1], t as u32 + 1), "case {case}: occupied at t={}", t + 1);
+                assert!(w[0] == w[1] || res.edge_free(w[0], w[1], t as u32), "case {case}: swap at t={t}");
+            }
+            assert_eq!(res.free_after(goal).unwrap(), res.free_after(goal).unwrap().min(cells.len() as u32 - 1), "parks safely");
+            if which == 0 {
+                exp_tick += a.stats.expansions;
+                exp_sipp += sol.stats.expansions;
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 60, "exercise solvable cases ({checked})");
+    // Speed is not asserted here: on these lightly crowded grids SIPP
+    // expands *more* states than the tick search (measured 3,781 vs 2,609),
+    // because waits are rare. Its gain is in heavy congestion; see the spike
+    // benchmark.
+    let _ = (exp_tick, exp_sipp);
+}

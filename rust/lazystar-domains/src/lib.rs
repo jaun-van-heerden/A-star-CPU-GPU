@@ -16,6 +16,7 @@ pub mod arm;
 pub mod fleet;
 pub mod grid2d;
 pub mod mapf;
+pub mod sipp;
 pub mod smooth;
 pub mod spacetime;
 pub mod spatial;

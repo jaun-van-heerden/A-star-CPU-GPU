@@ -389,7 +389,7 @@ impl<S: Copy + Eq + Hash + Debug> Searcher<S> {
             }
 
             succ.clear();
-            problem.successors(&state, succ);
+            problem.successors_from(&state, e.g, succ);
             stats.generated += succ.len() as u64;
             for &(s2, c) in succ.iter() {
                 let g2 = e.g.saturating_add(c);

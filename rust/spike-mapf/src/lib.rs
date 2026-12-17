@@ -19,6 +19,7 @@
 use lazystar::{Config, Cost, FxHashMap, Searcher, INFINITE};
 use lazystar_domains::grid2d::{Connectivity, Grid2D};
 use lazystar_domains::mapf::{find_conflicts, plan_prioritized, Agent, MapfConfig};
+use lazystar_domains::sipp::SippProblem;
 use lazystar_domains::spacetime::{DynamicReservations, ReservationTable, SpaceTimeProblem, StState};
 use lazystar_domains::spatial::{distance_field, SpatialGraph};
 use std::cmp::Reverse;
@@ -571,6 +572,15 @@ fn arrival(p: &[u32], goal: u32) -> usize {
 /// Otherwise the old paths are restored exactly. Every intermediate state
 /// is a valid solution.
 pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
+    lacam_lns(inst, deadline, false)
+}
+
+/// As [`solve_lacam_lns`], with SIPP as the repair planner.
+pub fn solve_lacam_lns_sipp(inst: &Instance, deadline: Instant) -> Option<Paths> {
+    lacam_lns(inst, deadline, true)
+}
+
+fn lacam_lns(inst: &Instance, deadline: Instant, use_sipp: bool) -> Option<Paths> {
     let n = inst.starts.len();
     let mut paths = solve_lacam(inst, deadline)?;
     // Trim each path at its final arrival (the agent then parks).
@@ -585,6 +595,7 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
     }
     let horizon = 4 * (inst.g.width() + inst.g.height());
     let mut searcher = Searcher::new();
+    let mut sipp_searcher = Searcher::new();
     let mut rng = Rng(4242);
     let k = n.clamp(1, 8);
     let mut iter = 0u64;
@@ -637,15 +648,38 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
         let mut new: Vec<Vec<u32>> = Vec::with_capacity(k);
         let mut ok = true;
         for &a in &nbh {
-            let prob = SpaceTimeProblem::with_distance_field(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
-            let sol = searcher.solve(&prob, StState { cell: inst.starts[a], t: 0 }, &Config::default().with_max_expansions(200_000));
-            exp += sol.stats.expansions;
-            if !sol.found() {
+            let cfg = Config::default().with_max_expansions(200_000);
+            let found: Option<Vec<u32>> = if use_sipp {
+                let prob = SippProblem::new(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
+                prob.start(inst.starts[a]).and_then(|s0| {
+                    let sol = sipp_searcher.solve(&prob, s0, &cfg);
+                    exp += sol.stats.expansions;
+                    sol.found().then(|| prob.cells_per_tick(&sol.path))
+                })
+            } else {
+                let prob = SpaceTimeProblem::with_distance_field(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
+                let sol = searcher.solve(&prob, StState { cell: inst.starts[a], t: 0 }, &cfg);
+                exp += sol.stats.expansions;
+                sol.found().then(|| sol.path.iter().map(|s| s.cell).collect())
+            };
+            if found.is_none() && use_sipp && std::env::var("SIPP_CHECK").is_ok() {
+                let prob = SpaceTimeProblem::with_distance_field(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
+                let sol = searcher.solve(&prob, StState { cell: inst.starts[a], t: 0 }, &Config::default().with_max_expansions(2_000_000));
+                let sp = SippProblem::new(&inst.g, &rt, inst.goals[a], horizon, dist[a].clone());
+                let why = match sp.start(inst.starts[a]) {
+                    None => "no start interval".to_string(),
+                    Some(s0) => {
+                        let ss = sipp_searcher.solve(&sp, s0, &Config::default().with_max_expansions(2_000_000));
+                        format!("sipp {:?} after {} exp", ss.status, ss.stats.expansions)
+                    }
+                };
+                eprintln!("SIPP failed ({why}); tick search: {:?} after {} exp, cost {}", sol.status, sol.stats.expansions, sol.cost);
+            }
+            let Some(p) = found else {
                 ok = false;
                 stats.2 += 1;
                 break;
-            }
-            let p: Vec<u32> = sol.path.iter().map(|s| s.cell).collect();
+            };
             rt.add_path(&inst.g, &p, 0, true);
             new.push(p);
         }
@@ -666,7 +700,7 @@ pub fn solve_lacam_lns(inst: &Instance, deadline: Instant) -> Option<Paths> {
         }
     }
     if std::env::var("LNS_DEBUG").is_ok() {
-        eprintln!("LNS n={n}: {} iterations, {} accepted, {} failed | select {:.0} ms, repair {:.0} ms, {:.0} expansions per agent repair", stats.0, stats.1, stats.2, t_select * 1e3, t_repair * 1e3, exp as f64 / (stats.0 * k as u64).max(1) as f64);
+        eprintln!("LNS{} n={n}: {} iterations, {} accepted, {} failed | select {:.0} ms, repair {:.0} ms, {:.0} expansions per agent repair", if use_sipp { "-SIPP" } else { "" }, stats.0, stats.1, stats.2, t_select * 1e3, t_repair * 1e3, exp as f64 / (stats.0 * k as u64).max(1) as f64);
     }
     Some(paths)
 }
@@ -728,12 +762,56 @@ mod lns {
                 let far = Instant::now() + Duration::from_secs(10);
                 let base = solve_lacam(&inst, far).expect("lacam");
                 let (base_soc, _) = verify(&inst, &base).unwrap();
-                let lns = solve_lacam_lns(&inst, Instant::now() + Duration::from_millis(500)).expect("lns");
-                let (soc, _) = verify(&inst, &lns).unwrap_or_else(|e| panic!("{map_name}/{seed}: {e}"));
-                assert!(soc <= base_soc, "{map_name}/{seed}: LNS {soc} worse than LaCAM {base_soc}");
-                assert!(soc >= soc_lower_bound(&inst));
+                for f in [solve_lacam_lns, solve_lacam_lns_sipp] {
+                    let lns = f(&inst, Instant::now() + Duration::from_millis(500)).expect("lns");
+                    let (soc, _) = verify(&inst, &lns).unwrap_or_else(|e| panic!("{map_name}/{seed}: {e}"));
+                    assert!(soc <= base_soc, "{map_name}/{seed}: LNS {soc} worse than LaCAM {base_soc}");
+                    assert!(soc >= soc_lower_bound(&inst));
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sipp_regression {
+    use super::*;
+    use std::time::Duration;
+
+    /// SIPP must find a path, at the same cost, whenever the tick search does:
+    /// one robot replanned against the rest of a congested LaCAM solution
+    /// (the LNS repair situation where the inconsistent-heuristic bug showed).
+    #[test]
+    fn sipp_complete_where_tick_search_succeeds() {
+        let inst = instance("warehouse-64-40", 800, 0);
+        let mut paths = solve_lacam(&inst, Instant::now() + Duration::from_secs(10)).expect("lacam");
+        for (i, p) in paths.iter_mut().enumerate() {
+            p.truncate(arrival(p, inst.goals[i]) + 1);
+        }
+        let mut rt = DynamicReservations::new();
+        for p in &paths {
+            rt.add_path(&inst.g, p, 0, true);
+        }
+        let horizon = 4 * (inst.g.width() + inst.g.height());
+        let (mut tick_s, mut sipp_s) = (Searcher::new(), Searcher::new());
+        let mut both = 0;
+        for a in (0..800).step_by(7) {
+            rt.remove_path(&inst.g, &paths[a], 0, true);
+            let dist = distance_field(&inst.g, inst.goals[a]);
+            let cfg = Config::default().with_max_expansions(3_000_000);
+            let tick = SpaceTimeProblem::with_distance_field(&inst.g, &rt, inst.goals[a], horizon, dist.clone());
+            let t = tick_s.solve(&tick, StState { cell: inst.starts[a], t: 0 }, &cfg);
+            let sp = SippProblem::new(&inst.g, &rt, inst.goals[a], horizon, dist);
+            let s0 = sp.start(inst.starts[a]).expect("start is free at t = 0");
+            let s = sipp_s.solve(&sp, s0, &cfg);
+            if t.found() {
+                assert!(s.found(), "agent {a}: SIPP {:?} but the tick search found cost {}", s.status, t.cost);
+                assert_eq!(s.cost, t.cost, "agent {a}: SIPP must be as optimal");
+                both += 1;
+            }
+            rt.add_path(&inst.g, &paths[a], 0, true);
+        }
+        assert!(both > 50, "exercise many repairs ({both})");
     }
 }
 
@@ -765,9 +843,13 @@ mod lns_debug {
         for (m, n) in [("warehouse-64-40", 100), ("warehouse-64-40", 200), ("warehouse-64-40", 400), ("warehouse-64-40", 800)] {
             let inst = instance(m, n, 0);
             let t = Instant::now();
-            let p = solve_lacam_lns(&inst, Instant::now() + Duration::from_secs(1)).unwrap();
-            let paths_len: usize = p.iter().map(Vec::len).sum();
-            eprintln!("   ...{m} n={n}: {:?}, mean path length {:.0}", t.elapsed(), paths_len as f64 / n as f64);
+            for sipp in [false, true] {
+                let f = if sipp { solve_lacam_lns_sipp } else { solve_lacam_lns };
+                let p = f(&inst, Instant::now() + Duration::from_secs(1)).unwrap();
+                let (soc, _) = verify(&inst, &p).expect("valid");
+                eprintln!("   ...{m} n={n} sipp={sipp}: SoC/LB {:.3}", soc as f64 / soc_lower_bound(&inst) as f64);
+            }
+            let _ = t;
         }
     }
 }

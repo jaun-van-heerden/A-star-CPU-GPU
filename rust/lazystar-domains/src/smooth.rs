@@ -84,9 +84,18 @@ impl<P: Problem, L: Fn(&P::State, &P::State) -> Option<u8>> Problem for TurnPena
     type State = (P::State, u8);
 
     fn successors(&self, (s, h): &Self::State, out: &mut Vec<(Self::State, Cost)>) {
+        // Without g: forward as if g were unknown (time-independent bases).
+        self.successors_from(&(*s, *h), 0, out)
+    }
+
+    fn successors_from(&self, (s, h): &Self::State, g: Cost, out: &mut Vec<(Self::State, Cost)>) {
         let mut buf = self.scratch.borrow_mut();
         buf.clear();
-        self.base.successors(s, &mut buf);
+        // The base sees only its own path cost, not the turn penalties.
+        // That is exact for time-independent bases (the default
+        // `successors_from` ignores g); a time-dependent base under a turn
+        // penalty is not supported.
+        self.base.successors_from(s, g, &mut buf);
         for &(n, c) in buf.iter() {
             let (heading, extra) = match (self.label)(s, &n) {
                 Some(l) if *h != NO_HEADING && l != *h => (l, self.penalty),

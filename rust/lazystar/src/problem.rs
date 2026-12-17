@@ -25,6 +25,16 @@ pub trait Problem {
     /// so that the searcher can defer them [FR-5].
     fn successors(&self, state: &Self::State, out: &mut Vec<(Self::State, Cost)>);
 
+    /// Successors when the cost of reaching `state` is known to be `g`.
+    /// The searcher always calls this one. Override it only when edge costs
+    /// depend on arrival time, as in safe-interval planning; the default
+    /// ignores `g` and calls [`successors`](Self::successors).
+    #[inline]
+    fn successors_from(&self, state: &Self::State, g: Cost, out: &mut Vec<(Self::State, Cost)>) {
+        let _ = g;
+        self.successors(state, out)
+    }
+
     /// Lower bound on the cost from `state` to any goal (admissible), or
     /// [`INFINITE`] if no goal can be reached. Consistency is required for
     /// the optimality and weighted-A* bound guarantees.
@@ -72,6 +82,10 @@ impl<P: Problem + ?Sized> Problem for &P {
     #[inline]
     fn successors(&self, state: &Self::State, out: &mut Vec<(Self::State, Cost)>) {
         (**self).successors(state, out)
+    }
+    #[inline]
+    fn successors_from(&self, state: &Self::State, g: Cost, out: &mut Vec<(Self::State, Cost)>) {
+        (**self).successors_from(state, g, out)
     }
     #[inline]
     fn heuristic(&self, state: &Self::State) -> Cost {

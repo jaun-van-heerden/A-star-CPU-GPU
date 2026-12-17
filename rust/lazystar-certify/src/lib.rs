@@ -361,6 +361,10 @@ impl<P: BoxDomain<D> + ?Sized, const D: usize> Problem for Certified<'_, P, D> {
         self.base.successors(s, out)
     }
     #[inline]
+    fn successors_from(&self, s: &Self::State, g: Cost, out: &mut Vec<(Self::State, Cost)>) {
+        self.base.successors_from(s, g, out)
+    }
+    #[inline]
     fn heuristic(&self, s: &Self::State) -> Cost {
         self.base.heuristic(s)
     }
