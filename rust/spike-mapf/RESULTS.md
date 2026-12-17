@@ -104,6 +104,48 @@ keeps the change only if the sum of costs drops. Paths are removed through
 4. **Adaptive neighbourhood choice** (ALNS): weight the selection rules by
    how often each one leads to an accepted repair.
 
+## Phase 2: SIPP as the repair planner
+
+Safe Interval Path Planning (Phillips & Likhachev 2011), now in
+`lazystar-domains::sipp`. A state is `(cell, safe interval)`, so a wait of
+any length is one edge. It needed one backward-compatible core hook:
+`Problem::successors_from(state, g)` gives successor generation the arrival
+time.
+
+**Correctness**
+* Equal optimal cost to the tick search on 120 random crowded grids.
+* Complete and equally optimal on congested 800-robot repairs.
+* A bug was found and fixed. A time-aware heuristic built from interval
+  ends was admissible but *inconsistent*, and because SIPP successors
+  depend on g, that made SIPP incomplete: 7 repairs returned "no path"
+  where the tick search found one. The heuristic is now distance-only, and
+  a regression test fails on the old version.
+
+**Effect inside LNS** (warehouse, 1 s)
+
+| robots | expansions per repair, tick → SIPP | iterations, tick → SIPP |
+|---:|---:|---:|
+| 400 | 2,515 → 950 | 234 → 256 |
+| 800 | 14,561 → **2,693** | 39 → 72 |
+
+**Quality, full benchmark** (SoC / LB, LNS 1 s; tick repair → SIPP repair)
+* empty 400: 1.61 → **1.51**
+* random 150: 1.28 → **1.22**
+* random 200: 1.58 → **1.41**
+* warehouse 400: 1.72 → **1.61**
+* warehouse 800: 3.63 → 3.61
+* Equal elsewhere (lighter crowds).
+
+**What limits it now:** each SIPP expansion is about 3× as expensive,
+because every repair rebuilds the safe intervals of every cell it touches,
+although an iteration changes only about 8 paths.
+
+**Next steps**
+* A persistent interval cache, invalidated only for cells whose
+  reservations changed.
+* Parallel LNS.
+* A better first solution at 800 robots.
+
 ---
 
 # MAPF spike benchmark
@@ -117,146 +159,165 @@ SoC/LB = sum of costs ÷ sum of individual shortest paths (1.00 = no agent delay
 
 | agents | solver | solved | median time | SoC / LB | makespan |
 |---:|---|---:|---:|---:|---:|
-| 10 | PP (ours) | 3/3 | 0.45 ms | 1.01 | 38 |
-| 10 | PP + start parking (ours) | 3/3 | 0.42 ms | 1.01 | 38 |
-| 10 | PIBT | 3/3 | 0.33 ms | 1.00 | 38 |
-| 10 | LaCAM | 3/3 | 0.32 ms | 1.00 | 38 |
-| 10 | CBS | 3/3 | 1.29 ms | 1.00 | 38 |
+| 10 | PP (ours) | 3/3 | 0.44 ms | 1.01 | 38 |
+| 10 | PP + start parking (ours) | 3/3 | 0.43 ms | 1.01 | 38 |
+| 10 | PIBT | 3/3 | 0.27 ms | 1.00 | 38 |
+| 10 | LaCAM | 3/3 | 0.27 ms | 1.00 | 38 |
+| 10 | CBS | 3/3 | 1.15 ms | 1.00 | 38 |
 | 10 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.00 | 38 |
 | 10 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 38 |
-| 25 | PP (ours) | 3/3 | 0.70 ms | 1.06 | 38 |
-| 25 | PP + start parking (ours) | 3/3 | 0.68 ms | 1.07 | 38 |
-| 25 | PIBT | 3/3 | 0.69 ms | 1.09 | 38 |
-| 25 | LaCAM | 3/3 | 0.69 ms | 1.09 | 38 |
-| 25 | CBS | 2/3 | 6.87 ms | 1.00 | 38 |
+| 10 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 38 |
+| 25 | PP (ours) | 3/3 | 0.58 ms | 1.06 | 38 |
+| 25 | PP + start parking (ours) | 3/3 | 0.61 ms | 1.07 | 38 |
+| 25 | PIBT | 3/3 | 0.63 ms | 1.09 | 38 |
+| 25 | LaCAM | 3/3 | 0.63 ms | 1.09 | 38 |
+| 25 | CBS | 2/3 | 5.97 ms | 1.00 | 38 |
 | 25 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.00 | 38 |
 | 25 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 38 |
-| 50 | PP (ours) | 3/3 | 1.16 ms | 1.07 | 47 |
-| 50 | PP + start parking (ours) | 1/3 | 1.42 ms | 1.12 | 49 |
-| 50 | PIBT | 3/3 | 1.31 ms | 1.16 | 47 |
-| 50 | LaCAM | 3/3 | 1.36 ms | 1.16 | 47 |
+| 25 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 38 |
+| 50 | PP (ours) | 3/3 | 1.20 ms | 1.07 | 47 |
+| 50 | PP + start parking (ours) | 1/3 | 1.40 ms | 1.12 | 49 |
+| 50 | PIBT | 3/3 | 1.30 ms | 1.16 | 47 |
+| 50 | LaCAM | 3/3 | 1.32 ms | 1.16 | 47 |
 | 50 | CBS | 1/3 | 29 ms | 1.00 | 44 |
 | 50 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.00 | 47 |
 | 50 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 47 |
-| 100 | PP (ours) | 3/3 | 2.57 ms | 1.15 | 47 |
+| 50 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 47 |
+| 100 | PP (ours) | 3/3 | 2.60 ms | 1.15 | 47 |
 | 100 | PP + start parking (ours) | 0/3 | | | |
-| 100 | PIBT | 3/3 | 2.67 ms | 1.27 | 48 |
+| 100 | PIBT | 3/3 | 2.62 ms | 1.27 | 48 |
 | 100 | LaCAM | 3/3 | 2.67 ms | 1.27 | 48 |
 | 100 | CBS | 0/3 | | | |
 | 100 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.01 | 47 |
 | 100 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 47 |
-| 200 | PP (ours) | 2/3 | 10 ms | 1.23 | 48 |
+| 100 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.01 | 47 |
+| 200 | PP (ours) | 2/3 | 5.89 ms | 1.23 | 48 |
 | 200 | PP + start parking (ours) | skipped | | | |
-| 200 | PIBT | 3/3 | 5.57 ms | 1.48 | 50 |
-| 200 | LaCAM | 3/3 | 5.51 ms | 1.48 | 50 |
+| 200 | PIBT | 3/3 | 5.29 ms | 1.48 | 50 |
+| 200 | LaCAM | 3/3 | 5.49 ms | 1.48 | 50 |
 | 200 | CBS | skipped | | | |
 | 200 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.12 | 50 |
 | 200 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.03 | 50 |
+| 200 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.04 | 50 |
 | 400 | PP (ours) | 0/3 | | | |
 | 400 | PP + start parking (ours) | skipped | | | |
-| 400 | PIBT | 3/3 | 17 ms | 1.95 | 57 |
-| 400 | LaCAM | 3/3 | 17 ms | 1.95 | 57 |
+| 400 | PIBT | 3/3 | 11 ms | 1.95 | 57 |
+| 400 | LaCAM | 3/3 | 12 ms | 1.95 | 57 |
 | 400 | CBS | skipped | | | |
 | 400 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 109 ms | 1.92 | 57 |
-| 400 | LaCAM + LNS, 1 s (ours) | 3/3 | 1008 ms | 1.63 | 56 |
+| 400 | LaCAM + LNS, 1 s (ours) | 3/3 | 1014 ms | 1.61 | 56 |
+| 400 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.51 | 56 |
 
 ## random-32-32-20
 
 | agents | solver | solved | median time | SoC / LB | makespan |
 |---:|---|---:|---:|---:|---:|
-| 10 | PP (ours) | 3/3 | 0.38 ms | 1.06 | 35 |
-| 10 | PP + start parking (ours) | 2/3 | 0.43 ms | 1.08 | 34 |
-| 10 | PIBT | 3/3 | 0.34 ms | 1.06 | 35 |
-| 10 | LaCAM | 3/3 | 0.33 ms | 1.06 | 35 |
-| 10 | CBS | 3/3 | 0.84 ms | 1.02 | 35 |
+| 10 | PP (ours) | 3/3 | 0.39 ms | 1.06 | 35 |
+| 10 | PP + start parking (ours) | 2/3 | 0.39 ms | 1.08 | 34 |
+| 10 | PIBT | 3/3 | 0.32 ms | 1.06 | 35 |
+| 10 | LaCAM | 3/3 | 0.34 ms | 1.06 | 35 |
+| 10 | CBS | 3/3 | 0.65 ms | 1.02 | 35 |
 | 10 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.02 | 35 |
 | 10 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.02 | 35 |
-| 25 | PP (ours) | 3/3 | 0.97 ms | 1.09 | 45 |
-| 25 | PP + start parking (ours) | 2/3 | 0.92 ms | 1.12 | 44 |
-| 25 | PIBT | 2/3 | 1.12 ms | 1.18 | 44 |
-| 25 | LaCAM | 3/3 | 1.12 ms | 1.23 | 48 |
-| 25 | CBS | 1/3 | 13 ms | 1.01 | 49 |
+| 10 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.02 | 35 |
+| 25 | PP (ours) | 3/3 | 0.70 ms | 1.09 | 45 |
+| 25 | PP + start parking (ours) | 2/3 | 0.68 ms | 1.12 | 44 |
+| 25 | PIBT | 2/3 | 0.81 ms | 1.18 | 44 |
+| 25 | LaCAM | 3/3 | 0.82 ms | 1.23 | 48 |
+| 25 | CBS | 1/3 | 7.92 ms | 1.01 | 49 |
 | 25 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.02 | 45 |
 | 25 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.02 | 45 |
-| 50 | PP (ours) | 2/3 | 2.53 ms | 1.12 | 45 |
-| 50 | PP + start parking (ours) | 1/3 | 3.32 ms | 1.17 | 48 |
-| 50 | PIBT | 3/3 | 2.49 ms | 1.25 | 48 |
-| 50 | LaCAM | 3/3 | 1.67 ms | 1.25 | 48 |
+| 25 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.02 | 45 |
+| 50 | PP (ours) | 2/3 | 1.50 ms | 1.12 | 45 |
+| 50 | PP + start parking (ours) | 1/3 | 1.92 ms | 1.17 | 48 |
+| 50 | PIBT | 3/3 | 1.66 ms | 1.25 | 48 |
+| 50 | LaCAM | 3/3 | 1.66 ms | 1.25 | 48 |
 | 50 | CBS | 0/3 | | | |
 | 50 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.04 | 49 |
 | 50 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.03 | 48 |
-| 100 | PP (ours) | 3/3 | 4.31 ms | 1.26 | 55 |
+| 50 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.03 | 47 |
+| 100 | PP (ours) | 3/3 | 4.27 ms | 1.26 | 55 |
 | 100 | PP + start parking (ours) | 0/3 | | | |
-| 100 | PIBT | 2/3 | 3.81 ms | 1.47 | 56 |
-| 100 | LaCAM | 3/3 | 4.11 ms | 1.47 | 56 |
+| 100 | PIBT | 2/3 | 3.92 ms | 1.47 | 56 |
+| 100 | LaCAM | 3/3 | 3.43 ms | 1.47 | 56 |
 | 100 | CBS | skipped | | | |
-| 100 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.26 | 53 |
-| 100 | LaCAM + LNS, 1 s (ours) | 3/3 | 1007 ms | 1.13 | 53 |
+| 100 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 121 ms | 1.25 | 53 |
+| 100 | LaCAM + LNS, 1 s (ours) | 3/3 | 1016 ms | 1.13 | 53 |
+| 100 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.12 | 55 |
 | 150 | PP (ours) | 0/3 | | | |
 | 150 | PP + start parking (ours) | skipped | | | |
-| 150 | PIBT | 1/3 | 5.38 ms | 1.77 | 64 |
-| 150 | LaCAM | 3/3 | 6.42 ms | 1.77 | 74 |
+| 150 | PIBT | 1/3 | 5.33 ms | 1.77 | 64 |
+| 150 | LaCAM | 3/3 | 5.61 ms | 1.77 | 74 |
 | 150 | CBS | skipped | | | |
-| 150 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 105 ms | 1.57 | 69 |
-| 150 | LaCAM + LNS, 1 s (ours) | 3/3 | 1009 ms | 1.28 | 56 |
+| 150 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.55 | 64 |
+| 150 | LaCAM + LNS, 1 s (ours) | 3/3 | 1013 ms | 1.28 | 55 |
+| 150 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.22 | 57 |
 | 200 | PP (ours) | skipped | | | |
 | 200 | PP + start parking (ours) | skipped | | | |
-| 200 | PIBT | 2/3 | 10 ms | 2.19 | 78 |
-| 200 | LaCAM | 3/3 | 7.70 ms | 2.15 | 85 |
+| 200 | PIBT | 2/3 | 7.44 ms | 2.19 | 78 |
+| 200 | LaCAM | 3/3 | 7.75 ms | 2.15 | 85 |
 | 200 | CBS | skipped | | | |
-| 200 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 102 ms | 2.11 | 84 |
-| 200 | LaCAM + LNS, 1 s (ours) | 3/3 | 1001 ms | 1.61 | 64 |
+| 200 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 101 ms | 2.11 | 84 |
+| 200 | LaCAM + LNS, 1 s (ours) | 3/3 | 1008 ms | 1.58 | 61 |
+| 200 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.41 | 64 |
 
 ## warehouse-64-40
 
 | agents | solver | solved | median time | SoC / LB | makespan |
 |---:|---|---:|---:|---:|---:|
-| 10 | PP (ours) | 3/3 | 1.37 ms | 1.01 | 72 |
-| 10 | PP + start parking (ours) | 3/3 | 0.88 ms | 1.01 | 72 |
-| 10 | PIBT | 3/3 | 0.78 ms | 1.05 | 72 |
+| 10 | PP (ours) | 3/3 | 1.34 ms | 1.01 | 72 |
+| 10 | PP + start parking (ours) | 3/3 | 0.80 ms | 1.01 | 72 |
+| 10 | PIBT | 3/3 | 0.64 ms | 1.05 | 72 |
 | 10 | LaCAM | 3/3 | 0.57 ms | 1.05 | 72 |
-| 10 | CBS | 3/3 | 1.40 ms | 1.00 | 72 |
+| 10 | CBS | 3/3 | 1.08 ms | 1.00 | 72 |
 | 10 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.00 | 72 |
 | 10 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 72 |
-| 25 | PP (ours) | 3/3 | 2.11 ms | 1.05 | 71 |
-| 25 | PP + start parking (ours) | 1/3 | 1.65 ms | 1.02 | 83 |
-| 25 | PIBT | 3/3 | 1.41 ms | 1.11 | 71 |
-| 25 | LaCAM | 3/3 | 1.41 ms | 1.11 | 71 |
-| 25 | CBS | 3/3 | 6.46 ms | 1.00 | 71 |
+| 10 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 72 |
+| 25 | PP (ours) | 3/3 | 2.20 ms | 1.05 | 71 |
+| 25 | PP + start parking (ours) | 1/3 | 1.78 ms | 1.02 | 83 |
+| 25 | PIBT | 3/3 | 1.38 ms | 1.11 | 71 |
+| 25 | LaCAM | 3/3 | 1.46 ms | 1.11 | 71 |
+| 25 | CBS | 3/3 | 6.59 ms | 1.00 | 71 |
 | 25 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.00 | 71 |
 | 25 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 71 |
-| 50 | PP (ours) | 3/3 | 2.98 ms | 1.09 | 81 |
-| 50 | PP + start parking (ours) | 2/3 | 3.24 ms | 1.08 | 83 |
-| 50 | PIBT | 3/3 | 2.86 ms | 1.17 | 81 |
-| 50 | LaCAM | 3/3 | 2.89 ms | 1.17 | 81 |
+| 25 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.00 | 71 |
+| 50 | PP (ours) | 3/3 | 2.90 ms | 1.09 | 81 |
+| 50 | PP + start parking (ours) | 2/3 | 3.12 ms | 1.08 | 83 |
+| 50 | PIBT | 3/3 | 2.85 ms | 1.17 | 81 |
+| 50 | LaCAM | 3/3 | 2.85 ms | 1.17 | 81 |
 | 50 | CBS | 0/3 | | | |
 | 50 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.01 | 81 |
 | 50 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.01 | 81 |
-| 100 | PP (ours) | 3/3 | 6.35 ms | 1.13 | 79 |
+| 50 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.01 | 81 |
+| 100 | PP (ours) | 3/3 | 6.29 ms | 1.13 | 79 |
 | 100 | PP + start parking (ours) | 0/3 | | | |
-| 100 | PIBT | 3/3 | 5.96 ms | 1.32 | 79 |
-| 100 | LaCAM | 3/3 | 6.02 ms | 1.32 | 79 |
+| 100 | PIBT | 3/3 | 5.76 ms | 1.32 | 79 |
+| 100 | LaCAM | 3/3 | 5.87 ms | 1.32 | 79 |
 | 100 | CBS | skipped | | | |
 | 100 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 100 ms | 1.04 | 79 |
-| 100 | LaCAM + LNS, 1 s (ours) | 3/3 | 1001 ms | 1.02 | 79 |
-| 200 | PP (ours) | 3/3 | 44 ms | 1.27 | 88 |
+| 100 | LaCAM + LNS, 1 s (ours) | 3/3 | 1000 ms | 1.02 | 79 |
+| 100 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1000 ms | 1.02 | 79 |
+| 200 | PP (ours) | 3/3 | 26 ms | 1.27 | 88 |
 | 200 | PP + start parking (ours) | skipped | | | |
 | 200 | PIBT | 3/3 | 12 ms | 1.56 | 89 |
 | 200 | LaCAM | 3/3 | 12 ms | 1.56 | 89 |
 | 200 | CBS | skipped | | | |
-| 200 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 105 ms | 1.38 | 89 |
-| 200 | LaCAM + LNS, 1 s (ours) | 3/3 | 1002 ms | 1.12 | 88 |
+| 200 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 101 ms | 1.38 | 89 |
+| 200 | LaCAM + LNS, 1 s (ours) | 3/3 | 1001 ms | 1.11 | 88 |
+| 200 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1001 ms | 1.12 | 88 |
 | 400 | PP (ours) | 0/3 | | | |
 | 400 | PP + start parking (ours) | skipped | | | |
-| 400 | PIBT | 3/3 | 29 ms | 2.07 | 116 |
-| 400 | LaCAM | 3/3 | 35 ms | 2.07 | 116 |
+| 400 | PIBT | 3/3 | 26 ms | 2.07 | 116 |
+| 400 | LaCAM | 3/3 | 27 ms | 2.07 | 116 |
 | 400 | CBS | skipped | | | |
-| 400 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 103 ms | 2.05 | 116 |
-| 400 | LaCAM + LNS, 1 s (ours) | 3/3 | 1003 ms | 1.72 | 105 |
+| 400 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 137 ms | 2.05 | 116 |
+| 400 | LaCAM + LNS, 1 s (ours) | 3/3 | 1035 ms | 1.72 | 105 |
+| 400 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1001 ms | 1.61 | 103 |
 | 800 | PP (ours) | skipped | | | |
 | 800 | PP + start parking (ours) | skipped | | | |
-| 800 | PIBT | 3/3 | 64 ms | 3.65 | 205 |
+| 800 | PIBT | 3/3 | 61 ms | 3.65 | 205 |
 | 800 | LaCAM | 3/3 | 61 ms | 3.65 | 205 |
 | 800 | CBS | skipped | | | |
-| 800 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 119 ms | 3.65 | 205 |
-| 800 | LaCAM + LNS, 1 s (ours) | 3/3 | 1008 ms | 3.63 | 204 |
+| 800 | LaCAM + LNS, 0.1 s (ours) | 3/3 | 117 ms | 3.65 | 205 |
+| 800 | LaCAM + LNS, 1 s (ours) | 3/3 | 1024 ms | 3.63 | 204 |
+| 800 | LaCAM + LNS-SIPP, 1 s (ours) | 3/3 | 1009 ms | 3.61 | 204 |
